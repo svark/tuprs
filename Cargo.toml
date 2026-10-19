@@ -27,6 +27,8 @@ nonempty = "0.12.0"
 tuppaths = { path = "../tuppaths" }
 tupcompat = { path = "../tupcompat" }
 
+tupetw = { path = "../tupetw" }
+
 [dev-dependencies]
 env_logger = "0.11.6"
 insta = { version = "1.42", features = ["json", "filters"] }

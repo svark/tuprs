@@ -229,6 +229,8 @@ pub(crate) struct ParseState {
     pub(crate) parse_context: ParseContext,
     /// history of included files parsed so far
     pub(crate) tup_files_read: Vec<TupPathDescriptor>,
+    /// Files written by shell substitutions while parsing this Tupfile.
+    pub(crate) shell_files_written: Vec<PathDescriptor>,
     /// cached config information that stores substituted parse state to a config file
     /// Only absolute paths (from build root) must be present such files or lazy assignments
     pub(crate) cached_config: Vec<(TupPathDescriptor, PathDescriptor)>,
@@ -2187,15 +2189,23 @@ impl DollarExprs {
                 );
                 // run sh -c over the args and process stdout
                 let mut cmd = shell(args.clone());
+                let tracker = tupetw::FileAccessTracker::start(std::process::id())
+                    .map_err(|e| log::error!("{}: unable to trace shell file accesses: {}", loc, e))
+                    .ok();
+                let mut child_id = None;
                 let outstr = match if args.len() > 8000 {
                     cmd.stdout(Stdio::piped()).spawn().and_then(|mut ch| {
+                        child_id = Some(ch.id());
                         if let Some(mut stdin) = ch.stdin.take() {
                             stdin.write_all(args.as_bytes())?;
                         }
                         Ok(ch)
                     })
                 } else {
-                    cmd.stdout(Stdio::piped()).spawn()
+                    cmd.stdout(Stdio::piped()).spawn().map(|ch| {
+                        child_id = Some(ch.id());
+                        ch
+                    })
                 } {
                     Ok(ch) => match ch.wait_with_output() {
                         Ok(output) => {
@@ -2228,6 +2238,27 @@ impl DollarExprs {
                         String::new()
                     }
                 };
+                if let Some(tracker) = tracker {
+                    let io = tracker.finish(child_id, m.path_buffers.get_root_dir())
+                        .unwrap_or_else(|e| {
+                            log::error!("{}: incomplete shell file access trace: {}", loc, e);
+                            tupetw::FileAccesses::default()
+                        });
+                    for path in io.reads {
+                        m.add_path_to_tupfiles_read(path);
+                    }
+                    for path in io.writes {
+                        match m.path_buffers.add_abs(&path) {
+                            Ok(pd) if !m.shell_files_written.contains(&pd) => {
+                                m.shell_files_written.push(pd);
+                            }
+                            Err(e) => {
+                                log::error!("{}: cannot record shell write {:?}: {}", loc, path, e);
+                            }
+                            _ => {}
+                        }
+                    }
+                }
                 debug!("shell evaluated to {}", outstr);
 
                 vec![PathExpr::from(outstr)]
@@ -3211,6 +3242,7 @@ pub struct ResolvedRules {
     resolved_tasks: Vec<ResolvedTask>,
     tupid: TupPathDescriptor,
     tup_files_read: Vec<PathDescriptor>,
+    shell_files_written: Vec<PathDescriptor>,
     globs_read: Vec<GlobPathDescriptor>,
 }
 
@@ -3230,6 +3262,11 @@ impl ResolvedRules {
     /// list of tupfiles read by parser while reading a single tupfile
     pub fn get_tupfiles_read(&self) -> &Vec<PathDescriptor> {
         &self.tup_files_read
+    }
+
+    /// Files under the build root written by `$(shell...)` commands or their descendants.
+    pub fn get_shell_files_written(&self) -> &[PathDescriptor] {
+        &self.shell_files_written
     }
 
     /// set links again after resolving missing inputs to links
@@ -3254,6 +3291,7 @@ impl ResolvedRules {
             tupid,
             tup_files_read,
             globs_read,
+            shell_files_written: Vec::new(),
         }
     }
 
@@ -3280,6 +3318,8 @@ impl ResolvedRules {
                 .append(&mut resolved_rules.resolved_tasks);
             self.tup_files_read
                 .append(&mut resolved_rules.tup_files_read);
+            self.shell_files_written
+                .append(&mut resolved_rules.shell_files_written);
             true
         } else {
             false
@@ -3739,7 +3779,13 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
         if let Some("lua") = tup_file_path.as_ref().extension().and_then(OsStr::to_str) {
             // wer are not going to  resolve group paths during the first phase of parsing.
             // both path buffers and path searcher are rc-cloned (with shared ref cells) and passed to the lua parser
-            let (arts, ps) = parse_script(parse_state, self.path_searcher.clone())?;
+            let (mut arts, ps) = parse_script(parse_state, self.path_searcher.clone())?;
+            for path in ps.get_tupfiles_read() {
+                if !arts.tup_files_read.contains(path) {
+                    arts.tup_files_read.push(path.clone());
+                }
+            }
+            arts.shell_files_written = ps.shell_files_written.clone();
             Ok((arts, ps.get_outs().clone()))
         } else {
             let stmts = parse_tupfile(tup_file_path)?;
@@ -3782,7 +3828,12 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
                 self.borrow_ref(),
                 parse_state.get_tupfiles_read(),
             )
-            .map(|resolved_rules| (resolved_rules, output_holder))
+            .map(|mut resolved_rules| {
+                // Keep parse dependencies even when the Tupfile emits no rules.
+                resolved_rules.tup_files_read = parse_state.tup_files_read;
+                resolved_rules.shell_files_written = parse_state.shell_files_written;
+                (resolved_rules, output_holder)
+            })
     }
 
     /// Re-resolve for resolved groups that were left unresolved in the first round of parsing
