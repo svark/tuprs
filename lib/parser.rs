@@ -541,14 +541,19 @@ fn parse_pathexpr_filter_out(i: Span) -> IResult<Span, PathExpr> {
     Ok((s, PathExpr::from(DollarExprs::FilterOut(patterns, text))))
 }
 
-/// parse $(shell command)
+/// Parse a shell expansion, with optional file-access tracking.
 fn parse_pathexpr_shell(i: Span) -> IResult<Span, PathExpr> {
     let (s, _) = tag("$(shell").parse(i)?;
+    let (s, trace_io) = cut(alt((
+        value(false, tag("-noio")),
+        value(true, tag("-io")),
+    )))
+    .parse(s)?;
     let (s, _) = parse_ws(s)?;
     let (s, (cmd, _)) = parse_pelist_till_delim_with_ws(s, ")", &BRKTOKSQ)?;
     let (s, _) = opt(parse_ws).parse(s)?;
     log::debug!("parsed shell: {:?}", cmd);
-    Ok((s, PathExpr::DollarExprs(DollarExprs::Shell(cmd))))
+    Ok((s, PathExpr::DollarExprs(DollarExprs::Shell(cmd, trace_io))))
 }
 
 fn be_32(s: Span) -> IResult<Span, i32> {
@@ -1128,11 +1133,8 @@ fn parse_task_target(i: Span) -> IResult<Span, TaskTarget> {
     let (s, targets) = alt((
         terminated(parse_ident, preceded(space0, tag(":")))
             .map_res(|x| Ok::<TaskTarget, Error>(TaskTarget::new_id(x))),
-        terminated(
-            |i| parse_pelist_till_delim_no_ws(i, ":", &BRKTOKS),
-            preceded(space0, tag(":")),
-        )
-        .map_res(|x| Ok::<TaskTarget, Error>(TaskTarget::new_outputs(x.0))),
+        (|i| parse_pelist_till_delim_no_ws(i, ":", &BRKTOKS))
+            .map_res(|x| Ok::<TaskTarget, Error>(TaskTarget::new_outputs(x.0))),
     ))
     .parse(i)?;
     Ok((s, targets))

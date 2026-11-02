@@ -521,31 +521,31 @@ impl ConvToString for Lua {
 
 impl<Q: PathSearcher + 'static> UserData for TupScriptContext<Q> {
     fn add_methods<'lua, M: UserDataMethods<Self>>(methods: &mut M) {
-        methods.add_method("getconfig", |_, ctx, var: (mlua::String,)| {
+        methods.add_method("getconfig", |_, ctx, var: (mlua::LuaString,)| {
             let varstr = var.0.to_string_lossy().to_string();
             let conf = ctx.config(varstr.as_str());
             Ok(conf)
         });
         methods.add_method("getcwd", |_, ctx, _: ()| Ok(ctx.get_cwd()));
 
-        methods.add_function("base", |_, path: (mlua::String,)| {
+        methods.add_function("base", |_, path: (mlua::LuaString,)| {
             let v = path.0.to_string_lossy().to_string();
             let bname = Self::base(&v);
             Ok(bname)
         });
 
-        methods.add_function("file", |_, path: (mlua::String,)| {
+        methods.add_function("file", |_, path: (mlua::LuaString,)| {
             let v = path.0.to_string_lossy().to_string();
             let fname = Self::file(&v);
             Ok(fname)
         });
-        methods.add_function("getdirectory", |_, path: (mlua::String,)| {
+        methods.add_function("getdirectory", |_, path: (mlua::LuaString,)| {
             let v = path.0.to_string_lossy().to_string();
             let d = Self::dir(&v);
             Ok(d)
         });
 
-        methods.add_function("ext", |_, path: (mlua::String,)| {
+        methods.add_function("ext", |_, path: (mlua::LuaString,)| {
             let v = path.0.to_string_lossy().to_string();
             let ext = Self::extension(&v);
             Ok(ext)
@@ -558,7 +558,7 @@ impl<Q: PathSearcher + 'static> UserData for TupScriptContext<Q> {
                 .collect::<Vec<_>>())
         });
 
-        methods.add_method_mut("export", |_, ctx, var: (mlua::String,)| {
+        methods.add_method_mut("export", |_, ctx, var: (mlua::LuaString,)| {
             let varstr = var.0.to_string_lossy().to_string();
             ctx.export(varstr);
             Ok(())

@@ -241,8 +241,8 @@ pub(crate) fn write_pathexpr<W: Write>(writer: &mut W, pathexpr: &PathExpr) -> c
                 write_pathexprs(writer, e)?;
                 write!(writer, ")")?;
             }
-            DollarExprs::Shell(script) => {
-                write!(writer, "$(shell ")?;
+            DollarExprs::Shell(script, track_io) => {
+                write!(writer, "$(shell-{} ", if *track_io { "io" } else { "noio" })?;
                 write_pathexprs(writer, script)?;
                 write!(writer, ")")?;
             }

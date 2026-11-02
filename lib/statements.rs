@@ -275,8 +275,8 @@ pub(crate) enum DollarExprs {
     If(Vec<PathExpr>, Vec<PathExpr>, Vec<PathExpr>),
     // $(call name, arg1, arg2, ...)
     Call(Vec<PathExpr>, Vec<Vec<PathExpr>>),
-    // $(shell ..)
-    Shell(Vec<PathExpr>),
+    // $(shell-io ..) or $(shell-noio ..)
+    Shell(Vec<PathExpr>, bool),
     // $(grep-files search-string glob-pattern, ...)
     GrepFiles(Vec<PathExpr>, Vec<PathExpr>),
     // $(info ..) or  $(warning ..) or $(error ..)

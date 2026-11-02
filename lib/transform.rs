@@ -1427,9 +1427,9 @@ impl DollarExprs {
                 let args: Vec<_> = args.iter().map(|x| x.subst_callargs(m)).collect();
                 DExpr(DollarExprs::Call(name.clone(), args))
             }
-            DollarExprs::Shell(ref vs) => {
+            DollarExprs::Shell(ref vs, track_io) => {
                 let vs = vs.subst_callargs(m);
-                DExpr(DollarExprs::Shell(vs))
+                DExpr(DollarExprs::Shell(vs, *track_io))
             }
 
             DollarExprs::Eval(ref e) => {
@@ -2179,7 +2179,7 @@ impl DollarExprs {
                     pes.subst_pe(m, path_searcher)
                 }
             }
-            DollarExprs::Shell(cmd) => {
+            DollarExprs::Shell(cmd, track_io) => {
                 let subst_val = cmd.subst_pe(m, path_searcher);
                 let args = normalize_shell_args(subst_val.cat());
                 let loc = m.get_include_path_str();
@@ -2189,12 +2189,21 @@ impl DollarExprs {
                 );
                 // run sh -c over the args and process stdout
                 let mut cmd = shell(args.clone());
-                let tracker = tupetw::FileAccessTracker::start(std::process::id())
-                    .map_err(|e| log::error!("{}: unable to trace shell file accesses: {}", loc, e))
-                    .ok();
+                let tracker = if *track_io {
+                    tupetw::FileAccessTracker::start(std::process::id())
+                        .map_err(|e| {
+                            log::error!("{}: unable to trace shell file accesses: {}", loc, e)
+                        })
+                        .ok()
+                } else {
+                    None
+                };
                 let mut child_id = None;
                 let outstr = match if args.len() > 8000 {
-                    cmd.stdout(Stdio::piped()).spawn().and_then(|mut ch| {
+                    cmd.stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .and_then(|mut ch| {
                         child_id = Some(ch.id());
                         if let Some(mut stdin) = ch.stdin.take() {
                             stdin.write_all(args.as_bytes())?;
@@ -2202,7 +2211,10 @@ impl DollarExprs {
                         Ok(ch)
                     })
                 } else {
-                    cmd.stdout(Stdio::piped()).spawn().map(|ch| {
+                    cmd.stdout(Stdio::piped())
+                        .stderr(Stdio::piped())
+                        .spawn()
+                        .map(|ch| {
                         child_id = Some(ch.id());
                         ch
                     })
@@ -2213,8 +2225,8 @@ impl DollarExprs {
                                 let status = describe_exit_status(&output.status);
                                 let stderr = String::from_utf8_lossy(&output.stderr);
                                 log::error!(
-                                    "{}: shell command `{}` failed with {}{}",
-                                    loc,
+                                    "Shell command failed at:\n{}\nCommand: `{}`\nExit status: {}{}",
+                                    loc.trim_end(),
                                     args,
                                     status,
                                     if stderr.trim().is_empty() {

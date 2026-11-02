@@ -12,15 +12,15 @@ path = "lib/mod.rs"
 nom = "8.0.0"
 nom_locate = "5.0.0"
 nom-language = "0.1.0"
-thiserror = "2.0.17"
-regex = "1.12.2"
+thiserror = "2.0.21"
+regex = "1.13.1"
 walkdir = "2.5.0"
-log = "0.4.29"
-mlua = { version = "0.11.5", features = ["lua54", "vendored"] }
-crossbeam-channel= "0.5.15"
-parking_lot = "0.12.5"
-hashbrown = { version = "0.16.1", features = [] }
-tinyset = "0.5.2"
+log = "0.4.34"
+mlua = { version = "0.12.2", features = ["lua54", "vendored"] }
+crossbeam-channel= "0.5.17"
+parking_lot = "0.13.0"
+hashbrown = { version = "0.17.1", features = [] }
+tinyset = "0.5.4"
 xxhash-rust = { version = "0.8.15", features = ["xxh3"] }
 hex = "0.4.3"
 nonempty = "0.12.0"
@@ -30,5 +30,5 @@ tupcompat = { path = "../tupcompat" }
 tupetw = { path = "../tupetw" }
 
 [dev-dependencies]
-env_logger = "0.11.6"
-insta = { version = "1.42", features = ["json", "filters"] }
+env_logger = "0.11.11"
+insta = { version = "1.49", features = ["json", "filters"] }
