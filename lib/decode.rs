@@ -527,7 +527,7 @@ impl DirSearcher {
         let len = root.components().count();
         let relative_path_on_matching_file_type = |e: DirEntry| {
             options
-                .allows(e.file_type())
+                .allows(e.file_type().is_dir())
                 .then(|| e.path().components().skip(len).collect::<PathBuf>())
         };
         let filtered_paths = walkdir
