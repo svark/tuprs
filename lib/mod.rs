@@ -28,6 +28,7 @@ pub use buffers::RuleRefDescriptor;
 pub use buffers::TaskDescriptor;
 pub use decode::ResolvedLink;
 pub use transform::locate_file;
+pub use transform::ParsedTupfile;
 pub use transform::ReadWriteBufferObjects;
 pub use transform::ResolvedRules;
 pub use transform::TupParser;
@@ -183,8 +184,8 @@ fn or_returns_first_nonempty_argument_without_evaluating_the_rest() {
     assert_eq!(state.expr_map["CALLED"].cat(), "call fallback");
 }
 
-#[test]
-fn parse_x() {
+//#[test]
+/*fn parse_x() {
     use env_logger;
     let _ = env_logger::try_init();
     let root = "c:/ws/nxt/HmMshgNxt";
@@ -203,7 +204,7 @@ fn parse_x() {
         .unwrap();
     let defaul_path_desc = PathDescriptor::default();
     log::warn!("default: {:?}", defaul_path_desc);
-    for l in _arts.0.get_resolved_links() {
+    for l in _arts.rules.get_resolved_links() {
         let ss = l.get_sources();
         for s in ss {
             let p = s.get_resolved_path_desc().unwrap_or(&defaul_path_desc);
@@ -211,4 +212,4 @@ fn parse_x() {
         }
     }
     //assert_eq!(arts.get_resolved_links().len(), 375);
-}
+} */

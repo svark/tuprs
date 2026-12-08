@@ -22,8 +22,8 @@ use crate::buffers::{
 };
 use crate::buffers::{GlobPath, InputResolvedType, SelOptions};
 use crate::decode::{
-    paths_with_pattern, DecodeInputPlaceHolders, DirSearcher, PathDiscovery, PathSearcher,
-    ResolvePaths, ResolvedLink, ResolvedTask, RuleFormulaInstance, TaskInstance,
+    paths_with_pattern, DecodeInputPlaceHolders, DirSearcher, OutputHandler, PathDiscovery,
+    PathSearcher, ResolvedLink, ResolvedTask, RuleFormulaInstance, TaskInstance,
 };
 use crate::errors::Error::{IoError, RootNotFound};
 use crate::errors::WrapErr;
@@ -244,6 +244,8 @@ pub(crate) struct ParseState {
     pub(crate) cur_tupfile_loc_stack: NonEmpty<TupLoc>,
     // outputs collected in current tupfile
     pub(crate) output_holder: OutputHolder,
+    pending_rules: Vec<LocatedStatement>,
+    resolved_rules: ResolvedRules,
     // cached list of assignment statements
     pub(crate) assignment_cache: HashMap<TupPathDescriptor, Vec<TupLocatedStatement>>,
 }
@@ -335,6 +337,39 @@ fn init_env() -> Vec<Env> {
 
 /// Accessor and constructors of ParseState
 impl ParseState {
+    pub(crate) fn resolve_pending_rules(
+        &mut self,
+        path_searcher: &impl PathSearcher,
+    ) -> Result<Vec<PathDescriptor>, Error> {
+        let mut outputs = Vec::new();
+        let tup_desc = self.get_tup_base_file();
+        for statement in std::mem::take(&mut self.pending_rules) {
+            let (rules, new_outputs) = statement.resolve_paths(
+                &tup_desc,
+                path_searcher,
+                &mut self.output_holder,
+                self.path_buffers.as_ref(),
+                &self.tup_files_read,
+            )?;
+            outputs.extend(new_outputs.get_output_files().iter().cloned());
+            self.resolved_rules.extend(rules);
+        }
+        Ok(outputs)
+    }
+
+    fn finish(mut self, path_searcher: &impl PathSearcher) -> Result<ParsedTupfile, Error> {
+        self.resolve_pending_rules(path_searcher)?;
+        for rule in &mut self.resolved_rules.resolved_links {
+            rule.set_tupfiles_read(&self.tup_files_read);
+        }
+        Ok(ParsedTupfile {
+            rules: self.resolved_rules,
+            outputs: self.output_holder,
+            tup_files_read: self.tup_files_read,
+            shell_files_written: self.shell_files_written,
+        })
+    }
+
     /// Initialize ParseState for var-substitution in given file `cur_file_desc`
     pub fn new(
         conf_map: &HashMap<String, Vec<PathExpr>>,
@@ -382,6 +417,7 @@ impl ParseState {
         tup_files_read.push(tupconfig); // tup.config is always a dependency whether it exists or not
 
         ParseState {
+            resolved_rules: ResolvedRules::new(cur_file_desc.clone()),
             conf_map: conf_map.clone(),
             expr_map: def_vars,
             cur_env_desc: EnvList::from(cur_env_desc),
@@ -477,7 +513,7 @@ impl ParseState {
         &self.cur_tupfile_loc_stack
     }
 
-    fn set_loc(&mut self, loc: &Loc) {
+    pub(crate) fn set_loc(&mut self, loc: &Loc) {
         self.cur_tupfile_loc_stack.last_mut().set_loc(loc.clone());
     }
 
@@ -725,6 +761,7 @@ impl ParseState {
     pub(crate) fn get_tupfiles_read(&self) -> &Vec<PathDescriptor> {
         &self.tup_files_read
     }
+
     pub(crate) fn add_path_to_tupfiles_read(&mut self, p0: PathBuf) {
         match self.path_buffers.add_abs(p0.clone()) {
             Ok(id) => self.tup_files_read.push(id),
@@ -838,6 +875,7 @@ impl ParseState {
 
         let include_path_stack = nonempty![TupLoc::new(&cur_file_desc, &Loc::default())];
         ParseState {
+            resolved_rules: ResolvedRules::new(cur_file_desc.clone()),
             expr_map: def_vars,
             cur_tupfile_loc_stack: include_path_stack,
             path_buffers: pbuffers,
@@ -2396,6 +2434,7 @@ impl DollarExprs {
         stmts_: &StatementsInFile,
     ) -> Vec<PathExpr> {
         debug!("eval stmts before subst: {:?} with val:{}", stmts_, val);
+        let pending_start = m.pending_rules.len();
         let mut stmts = stmts_.subst(m, path_searcher).unwrap_or_else(|e| {
             panic!(
                 "failed to subst eval body statements statement: {:?} with error: {}",
@@ -2403,6 +2442,7 @@ impl DollarExprs {
                 e
             )
         });
+        m.pending_rules.truncate(pending_start);
         debug!("eval stmts after subst: {:?}", stmts);
         stmts.cleanup();
 
@@ -2949,10 +2989,14 @@ impl LocatedStatement {
             .into_iter()
             .map(|d| d.pd.clone())
             .collect();
-        Ok(StatementsInFile::new_current(LocatedStatement::new(
+        let statement = LocatedStatement::new(
             Statement::Rule(l.subst_pe(parse_state, path_searcher), env_desc, load_dirs),
             loc,
-        )))
+        );
+        if !parse_state.is_in_expression() {
+            parse_state.pending_rules.push(statement.clone());
+        }
+        Ok(StatementsInFile::new_current(statement))
     }
 
     fn subst_task(
@@ -3131,6 +3175,10 @@ impl LocatedStatement {
                 if parse_state.read_cached_config(path_searcher) {
                     Ok(StatementsInFile::default())
                 } else {
+                    if parse_state.get_cur_file().extension() == Some(OsStr::new("lua")) {
+                        let statements = parse_script(parse_state, path_searcher, false)?;
+                        return Ok(parse_state.to_statements_in_file(statements));
+                    }
                     let include_stmts =
                         get_or_insert_parsed_statements(path_searcher.get_root(), parse_state)?;
                     let stat = include_stmts.subst(parse_state, path_searcher)?;
@@ -3160,6 +3208,10 @@ impl LocatedStatement {
             return parse_state.switch_tupfile_and_process(
                 &f,
                 |parse_state| -> Result<StatementsInFile, Error> {
+                    if parse_state.get_cur_file().extension() == Some(OsStr::new("lua")) {
+                        let statements = parse_script(parse_state, path_searcher, false)?;
+                        return Ok(parse_state.to_statements_in_file(statements));
+                    }
                     let include_stmts =
                         get_or_insert_parsed_statements(path_searcher.get_root(), parse_state)?;
                     let stat = include_stmts.subst(parse_state, path_searcher)?;
@@ -3269,14 +3321,35 @@ pub struct TupParser<Q: PathSearcher + Sized + Send + 'static> {
     statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, StatementsInFile>>>, //< cache of parsed statements for each included file
 }
 
+/// Completed parsing result, including dependencies moved from the parsing state.
+#[derive(Debug)]
+pub struct ParsedTupfile {
+    /// Rules and tasks emitted by the Tupfile.
+    pub rules: ResolvedRules,
+    /// Generated files, bins, and groups.
+    pub outputs: OutputHolder,
+    tup_files_read: Vec<PathDescriptor>,
+    shell_files_written: Vec<PathDescriptor>,
+}
+
+impl ParsedTupfile {
+    /// Files read while parsing, including includes even when no rules are emitted.
+    pub fn get_tupfiles_read(&self) -> &[PathDescriptor] {
+        &self.tup_files_read
+    }
+
+    /// Files under the build root written by shell substitutions or their descendants.
+    pub fn get_shell_files_written(&self) -> &[PathDescriptor] {
+        &self.shell_files_written
+    }
+}
+
 /// ResolvedRules represent fully resolved rules/tasks along with their inputs and outputs that the parser gathers.
 #[derive(Debug, Clone, Default)]
 pub struct ResolvedRules {
     resolved_links: Vec<ResolvedLink>,
     resolved_tasks: Vec<ResolvedTask>,
     tupid: TupPathDescriptor,
-    tup_files_read: Vec<PathDescriptor>,
-    shell_files_written: Vec<PathDescriptor>,
     globs_read: Vec<GlobPathDescriptor>,
 }
 
@@ -3293,16 +3366,6 @@ impl ResolvedRules {
         &self.tupid
     }
 
-    /// list of tupfiles read by parser while reading a single tupfile
-    pub fn get_tupfiles_read(&self) -> &Vec<PathDescriptor> {
-        &self.tup_files_read
-    }
-
-    /// Files under the build root written by `$(shell...)` commands or their descendants.
-    pub fn get_shell_files_written(&self) -> &[PathDescriptor] {
-        &self.shell_files_written
-    }
-
     /// set links again after resolving missing inputs to links
     pub fn set_resolved_links(&mut self, resolved_links: Vec<ResolvedLink>) {
         self.resolved_links = resolved_links;
@@ -3316,16 +3379,13 @@ impl ResolvedRules {
         resolved_links: Vec<ResolvedLink>,
         resolved_tasks: Vec<ResolvedTask>,
         tupid: TupPathDescriptor,
-        tup_files_read: Vec<PathDescriptor>,
         globs_read: Vec<GlobPathDescriptor>,
     ) -> ResolvedRules {
         ResolvedRules {
             resolved_links,
             resolved_tasks,
             tupid,
-            tup_files_read,
             globs_read,
-            shell_files_written: Vec::new(),
         }
     }
 
@@ -3350,10 +3410,6 @@ impl ResolvedRules {
                 .append(&mut resolved_rules.resolved_links);
             self.resolved_tasks
                 .append(&mut resolved_rules.resolved_tasks);
-            self.tup_files_read
-                .append(&mut resolved_rules.tup_files_read);
-            self.shell_files_written
-                .append(&mut resolved_rules.shell_files_written);
             true
         } else {
             false
@@ -3796,31 +3852,22 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
         Ok(ps)
     }
 
-    /// `parse` takes a tupfile or Tupfile.lua file, and gathers rules, groups, bins and file paths it finds in them.
-    /// These are all referenced by their ids that are generated  on the fly.
-    /// Upon success the parser returns `ResolvedRules` that holds  references to all the resolved outputs by their ids
-    /// The parser currently also allows you to read its buffers (id-object pairs) and even update it based on externally saved data via `ReadBufferObjects` and `WriteBufObjects`
-    /// See [ResolvedRules]
+    /// Parse a Tupfile or Tupfile.lua into rules, outputs, and parse-time dependencies.
+    /// The returned [ParsedTupfile] owns metadata moved from the parsing state.
+    /// Paths and rules are referenced by descriptors in the parser's shared buffers.
     pub fn parse<P: AsRef<Path>>(
         &mut self,
         tup_file_path: P,
-    ) -> Result<(ResolvedRules, OutputHolder), Error> {
+    ) -> Result<ParsedTupfile, Error> {
         // add tupfile path and tup environment to the buffer
 
-        let parse_state = self.prepare_to_parse(tup_file_path.as_ref(), None)?;
+        let mut parse_state = self.prepare_to_parse(tup_file_path.as_ref(), None)?;
         //load_conf_vars_relative_to(root, parse_state.get_tup_dir_desc())?
         // now we ready to parse the tupfile or tupfile.lua
         if let Some("lua") = tup_file_path.as_ref().extension().and_then(OsStr::to_str) {
-            // wer are not going to  resolve group paths during the first phase of parsing.
-            // both path buffers and path searcher are rc-cloned (with shared ref cells) and passed to the lua parser
-            let (mut arts, ps) = parse_script(parse_state, self.path_searcher.clone())?;
-            for path in ps.get_tupfiles_read() {
-                if !arts.tup_files_read.contains(path) {
-                    arts.tup_files_read.push(path.clone());
-                }
-            }
-            arts.shell_files_written = ps.shell_files_written.clone();
-            Ok((arts, ps.get_outs().clone()))
+            let searcher = self.get_path_searcher();
+            parse_script(&mut parse_state, searcher.deref(), true)?;
+            parse_state.finish(searcher.deref())
         } else {
             let stmts = parse_tupfile(tup_file_path)?;
             self.process_raw_statements(StatementsToResolve::new(stmts, parse_state))
@@ -3831,11 +3878,9 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
     pub fn process_raw_statements(
         &self,
         statements_to_resolve: StatementsToResolve,
-    ) -> Result<(ResolvedRules, OutputHolder), Error> {
+    ) -> Result<ParsedTupfile, Error> {
         let mut parse_state = statements_to_resolve.parse_state;
         let stmts = statements_to_resolve.statements;
-        let tup_desc = parse_state.get_cur_file_desc().clone();
-
         let stmts = parse_state.to_statements_in_file(stmts);
         let stmts_in_file: StatementsInFile = {
             let searcher = self.get_path_searcher();
@@ -3849,25 +3894,12 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
             Ok::<StatementsInFile, Error>(res)
         }?;
         log::info!(
-            "Num statements after substitution in tupfile {} is {}",
+            "Num statements after substitution in tupfile {} is {}, dependencies: {}",
             parse_state.get_cur_file().display(),
             stmts_in_file.len(),
+            parse_state.get_tupfiles_read().len(),
         );
-        let mut output_holder = parse_state.get_outs().clone();
-        stmts_in_file
-            .resolve_paths(
-                &tup_desc,
-                self.get_searcher().deref(),
-                &mut output_holder,
-                self.borrow_ref(),
-                parse_state.get_tupfiles_read(),
-            )
-            .map(|mut resolved_rules| {
-                // Keep parse dependencies even when the Tupfile emits no rules.
-                resolved_rules.tup_files_read = parse_state.tup_files_read;
-                resolved_rules.shell_files_written = parse_state.shell_files_written;
-                (resolved_rules, output_holder)
-            })
+        parse_state.finish(self.get_searcher().deref())
     }
 
     /// Re-resolve for resolved groups that were left unresolved in the first round of parsing

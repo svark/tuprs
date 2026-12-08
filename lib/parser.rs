@@ -335,7 +335,7 @@ fn parse_pathexpr_dollar_curl(i: Span) -> IResult<Span, PathExpr> {
 }
 
 // parse a references to a macro
-fn parse_pathexpr_macroref(i: Span) -> IResult<Span, PathExpr> {
+pub(crate) fn parse_pathexpr_macroref(i: Span) -> IResult<Span, PathExpr> {
     context(
         "reference to macro",
         parse_pathexpr_raw_macroref.map(PathExpr::MacroRef),
@@ -2059,7 +2059,7 @@ pub(crate) fn parse_tupfile<P: AsRef<Path>>(
 }
 
 /// locate TupRules.tup\[.lua\] walking up the directory tree
-pub(crate) fn locate_tuprules_from(cur_tupfile: PathDescriptor) -> Vec<PathDescriptor> {
+pub(crate) fn locate_tuprules_from(root: &Path, cur_tupfile: PathDescriptor) -> Vec<PathDescriptor> {
     let mut v = VecDeque::new();
 
     log::debug!("locating tuprules for {:?}", cur_tupfile.as_ref());
@@ -2071,7 +2071,7 @@ pub(crate) fn locate_tuprules_from(cur_tupfile: PathDescriptor) -> Vec<PathDescr
     // add the root path '.'
     {
         log::debug!("try:{:?}", anc);
-        let rulestup = anc.get_path_ref().as_path().join("TupRules.tup");
+        let rulestup = root.join(anc.get_path_ref().as_path()).join("Tuprules.tup");
         if rulestup.is_file() {
             let tupr = anc.join_leaf("Tuprules.tup");
             v.push_front(tupr.clone());

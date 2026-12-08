@@ -1,0 +1,2 @@
+include scripts/outer.lua
+: $(NESTED) |> echo $(TUP_CWD) %f > %o |> final.txt

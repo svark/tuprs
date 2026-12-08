@@ -104,7 +104,7 @@ pub trait PathDiscovery {
         sel: SelOptions,
     ) -> Result<Vec<MatchingPath>, Error> {
         let mut pes = Vec::new();
-        self.discover_paths_with_cb(
+        let discovered = self.discover_paths_with_cb(
             path_buffers,
             glob_path,
             |mp| {
@@ -112,17 +112,14 @@ pub trait PathDiscovery {
                 Ok(())
             },
             sel,
-        ).or_else(|e| {
-            match e {
-                Error::NoGlobMatches(_) =>
-                    {
-                        let pe = output_handler.discover_paths(path_buffers, glob_path)?;
-                        pes.extend(pe);
-                        Ok(pes.len())
-                    }
-                _ => Err(e),
+        );
+        match discovered {
+            Ok(0) | Err(Error::NoGlobMatches(_)) => {
+                pes.extend(output_handler.discover_paths(path_buffers, glob_path)?);
             }
-        })?;
+            Ok(_) => {}
+            Err(error) => return Err(error),
+        }
         Ok(pes)
     }
     /// Discover non output paths from glob string and return them as a vector
@@ -616,7 +613,7 @@ impl PathSearcher for DirSearcher {
         tup_cwd: &PathDescriptor,
         _path_buffers: &impl PathBuffers,
     ) -> Vec<PathDescriptor> {
-        crate::parser::locate_tuprules_from(tup_cwd.clone())
+        crate::parser::locate_tuprules_from(self.get_root(), tup_cwd.clone())
     }
 
     fn get_root(&self) -> &Path {
@@ -1444,6 +1441,10 @@ impl ResolvedLink {
         &self.tupfiles_read
     }
 
+    pub(crate) fn set_tupfiles_read(&mut self, tupfiles: &[PathDescriptor]) {
+        self.tupfiles_read = tupfiles.to_vec();
+    }
+
     #[allow(dead_code)]
     fn add_to_tupfiles_read(&mut self, tupfile: PathDescriptor) {
         self.tupfiles_read.push(tupfile);
@@ -1663,7 +1664,7 @@ impl ResolvePaths for ResolvedLink {
         path_searcher: &impl PathSearcher,
         outputs: &mut impl OutputHandler,
         path_buffers: &impl PathBuffers,
-        other_tupfiles_read: &Vec<PathDescriptor>,
+        _other_tupfiles_read: &Vec<PathDescriptor>,
     ) -> Result<ResolvedRules, Err> {
         let mut rlink: ResolvedLink = self.clone();
         rlink.primary_sources.clear();
@@ -1748,7 +1749,6 @@ impl ResolvePaths for ResolvedLink {
             vec![rlink],
             vec![],
             tup_desc.clone(),
-            other_tupfiles_read.clone(),
             Default::default(),
         ))
     }
@@ -1966,7 +1966,6 @@ impl LocatedStatement {
                 deglobbed,
                 tasks,
                 tup_desc.clone(),
-                tupfiles_read.clone(),
                 globs_read,
             ),
             output,
@@ -2074,10 +2073,10 @@ pub fn parse_tupfiles(
     let mut parser = TupParser::<DirSearcher>::try_new_from(root, DirSearcher::new_at(root))?;
     let mut output_holder = OutputHolder::new();
     for tup_file_path in tupfiles.iter() {
-        let (resolved_rules, outs) = parser.parse(tup_file_path)?;
-        artifacts_all.push(resolved_rules);
+        let parsed = parser.parse(tup_file_path)?;
+        artifacts_all.push(parsed.rules);
         let bo = parser.borrow_ref();
-        output_holder.merge_self_with(bo, &outs)?;
+        output_holder.merge_self_with(bo, &parsed.outputs)?;
     }
     parser.reresolve(&mut artifacts_all, output_holder)?;
     Ok((artifacts_all, parser.read_write_buffers()))

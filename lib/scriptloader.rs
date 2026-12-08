@@ -1,6 +1,6 @@
-use std::fs::File;
-use std::io::Read;
-use std::ops::{Deref, DerefMut};
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
+use std::ops::Deref;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -12,16 +12,16 @@ use mlua::{UserData, UserDataMethods};
 //use mlua::prelude::LuaUserDataRefMut;
 use nom::{AsBytes, Input};
 use nonempty::nonempty;
-use parking_lot::RwLock;
 
-use crate::buffers::{BufferObjects, OutputHolder, PathBuffers};
-use crate::decode::{OutputHandler, PathSearcher};
+use crate::buffers::{BufferObjects, PathBuffers};
+use crate::decode::PathSearcher;
 use crate::errors::Error as Err;
+use crate::parser::{parse_pathexpr_macroref, parse_pelist_till_line_end_with_ws, Span};
 use crate::statements::Statement::Rule;
 use crate::statements::*;
-use crate::transform::{to_pelist, ParseState, ResolvedRules};
+use crate::transform::{to_pelist, ParseState};
 use tuppaths::descs::PathDescriptor;
-use tuppaths::paths::{GlobPath, SelOptions};
+use tuppaths::paths::{GlobPath, MatchingPath, SelOptions};
 
 static LINENO: &'static str = "lineno";
 static CURDIR: &'static str = "curdir";
@@ -111,11 +111,12 @@ tup.ext(filename)
 Returns: string
 Returns the extension in the filename filename (excluding the .) or the empty string if there is no extension.
  */
-#[derive(Clone, Debug, Default)]
-pub struct TupScriptContext<Q: PathSearcher + Sized + 'static> {
-    parse_state: ParseState,
-    path_searcher: Arc<RwLock<Q>>,
-    arts: ResolvedRules,
+pub struct TupScriptContext<'a, 'state, Q: PathSearcher> {
+    parse_state: &'a RefCell<&'state mut ParseState>,
+    path_searcher: &'a Q,
+    statements: &'a RefCell<Vec<LocatedStatement>>,
+    reserved_globals: &'a HashSet<String>,
+    variables: &'a RefCell<HashMap<String, Vec<String>>>,
 }
 #[derive(Debug, Default, Clone)]
 pub struct ScriptInputBuilder {
@@ -302,7 +303,7 @@ impl ScriptRuleCommand {
         self.display_fn = display_fn.to_string();
         self
     }
-    pub(crate) fn build(self) -> RuleFormula {
+    pub(crate) fn build(self) -> mlua::Result<RuleFormula> {
         let display_fn = self.display_fn;
         let rule_display = if display_fn.is_empty() {
             None
@@ -310,155 +311,117 @@ impl ScriptRuleCommand {
             Some(RuleDescription::new("".to_string(), to_pelist(display_fn)))
         };
         let command = self.command;
-        RuleFormula::new(rule_display, to_pelist(command))
+        let input = Span::new(command.as_bytes());
+        let (input, macro_ref) = if command.starts_with('!') {
+            let (remaining, reference) = parse_pathexpr_macroref(input).map_err(|error| {
+                mlua::Error::runtime(format!("Invalid Lua rule macro: {error}"))
+            })?;
+            (remaining, Some(reference))
+        } else {
+            (input, None)
+        };
+        let mut formula: Vec<_> = macro_ref.into_iter().collect();
+        formula.extend(parse_script_expressions(input)?);
+        Ok(RuleFormula::new(rule_display, formula))
     }
 }
 
-impl<Q: PathSearcher> TupScriptContext<Q> {
-    pub(crate) fn new(
-        parse_state: ParseState,
-        path_searcher: Arc<RwLock<Q>>,
-    ) -> TupScriptContext<Q> {
-        TupScriptContext {
-            arts: ResolvedRules::new(parse_state.get_cur_file_desc().clone()),
-            parse_state,
-            path_searcher,
-        }
-    }
-
+impl<Q: PathSearcher> TupScriptContext<'_, '_, Q> {
     pub(crate) fn bo_as_mut(&self) -> Arc<BufferObjects> {
-        self.parse_state.get_path_buffers()
+        self.parse_state.borrow().get_path_buffers()
     }
-    pub(crate) fn get_mut_path_searcher(&self) -> parking_lot::RwLockWriteGuard<'_, Q> {
-        self.path_searcher.deref().write()
-    }
-    pub(crate) fn get_output_handler(&self) -> OutputHolder {
-        self.parse_state.get_outs().clone()
-    }
-    pub(crate) fn get_path_searcher(&self) -> parking_lot::RwLockReadGuard<'_, Q> {
-        self.path_searcher.deref().read()
-    }
-    pub fn take_parsed_state(&mut self) -> ParseState {
-        std::mem::take(&mut self.parse_state)
-    }
-    pub fn take_resolved_rules(&mut self) -> ResolvedRules {
-        std::mem::take(&mut self.arts)
+    pub(crate) fn get_path_searcher(&self) -> &Q {
+        self.path_searcher
     }
 
-    pub fn export(&mut self, var: String) {
-        let path_buffers = self.parse_state.get_path_buffers().clone();
-        let id = path_buffers.add_env_var(Env::new(var));
-        self.parse_state.add_env(&id);
+    pub fn export(&self, var: String) {
+        let mut state = self.parse_state.borrow_mut();
+        let id = state.path_buffers.add_env_var(Env::new(var));
+        state.add_env(&id);
     }
 
     pub fn for_each_rule(
-        &mut self,
+        &self,
         lineno: u32,
         inp: ScriptInputBuilder,
         rule_command: ScriptRuleCommand,
         out: ScriptOutputBuilder,
     ) -> Result<Vec<String>, mlua::Error> {
-        let source = inp.build_foreach();
-        let rule_formula = rule_command.build();
-        let target = out.build();
-        let cur_file_desc = self.parse_state.get_cur_file_desc();
-        let l = Link {
-            source,
-            target,
-            rule_formula,
-            pos: nonempty![TupLoc::new(cur_file_desc, &Loc::new(lineno, 0, 0))].into(),
-        };
-        let env = self.parse_state.cur_env_desc.clone();
-        let tupfiles_read = self.parse_state.get_tupfiles_read();
-        let statement = LocatedStatement {
-            statement: Rule(l, env, vec![]),
-            loc: Loc::new(lineno, 0, 0),
-        };
-        let mut output_handler = self.get_output_handler();
-        let (arts, outs) = statement
-            .resolve_paths(
-                self.parse_state.get_cur_file_desc(),
-                self.get_mut_path_searcher().deref_mut(),
-                &mut output_handler,
-                self.bo_as_mut().deref(),
-                tupfiles_read,
-            )
-            .expect("unable to resolve paths");
-        //self.resolved_links = rlinks.drain(..).map(|l| (l, env.clone())).collect();
-
-        let mut paths = Vec::new();
-        for i in outs.get_output_files().iter() {
-            paths.push(
-                self.bo_as_mut()
-                    .get_path(i)
-                    .as_path()
-                    .to_string_lossy()
-                    .to_string(),
-            );
-        }
-        self.arts.extend(arts);
-        Ok(paths)
+        self.emit_rule(lineno, inp.build_foreach(), rule_command, out)
     }
 
     pub fn rule(
-        &mut self,
+        &self,
         lineno: u32,
         inp: ScriptInputBuilder,
         rule_command: ScriptRuleCommand,
         out: ScriptOutputBuilder,
     ) -> Result<Vec<String>, mlua::Error> {
-        let source = inp.build();
-        let rule_formula = rule_command.build();
-        let target = out.build();
-        let cur_file_desc = self.parse_state.get_cur_file_desc();
+        self.emit_rule(lineno, inp.build(), rule_command, out)
+    }
+
+    fn emit_rule(
+        &self,
+        lineno: u32,
+        mut source: Source,
+        rule_command: ScriptRuleCommand,
+        out: ScriptOutputBuilder,
+    ) -> Result<Vec<String>, mlua::Error> {
+        let mut state = self.parse_state.borrow_mut();
+        state
+            .resolve_pending_rules(self.path_searcher)
+            .map_err(mlua::Error::external)?;
+        let rule_formula = rule_command.build()?;
+        let mut target = out.build();
+        source.primary = parse_script_variables(source.primary)?;
+        source.secondary = parse_script_variables(source.secondary)?;
+        target.primary = parse_script_variables(target.primary)?;
+        target.secondary = parse_script_variables(target.secondary)?;
+        let cur_file_desc = state.get_cur_file_desc();
         let l = Link {
             source,
             target,
             rule_formula,
             pos: nonempty![TupLoc::new(cur_file_desc, &Loc::new(lineno, 0, 0))].into(),
         };
-        let env = self.parse_state.cur_env_desc.clone();
-        let tupfiles_read = self.parse_state.get_tupfiles_read();
-        //self.links.push((l,env));
+        let env = state.cur_env_desc.clone();
         let statement = LocatedStatement {
             statement: Rule(l, env, vec![]),
             loc: Loc::new(lineno, 0, 0),
         };
-        let mut output_handler = self.get_output_handler();
-        let (arts, outs) = statement
-            .resolve_paths(
-                self.parse_state.get_cur_file_desc(),
-                self.get_mut_path_searcher().deref_mut(),
-                &mut output_handler,
-                self.bo_as_mut().deref(),
-                tupfiles_read,
-            )
-            .expect("unable to resolve paths");
-        let mut paths = Vec::new();
-        for i in outs.get_output_files().iter() {
-            let path = self.bo_as_mut().get_path_str(i);
-            paths.push(path);
-        }
-        self.arts.extend(arts);
-        Ok(paths)
+        let statements = statement
+            .subst(&mut state, self.path_searcher)
+            .map_err(mlua::Error::external)?;
+        statements.for_each(|statement| self.statements.borrow_mut().push(statement.clone()));
+        let outputs = state
+            .resolve_pending_rules(self.path_searcher)
+            .map_err(mlua::Error::external)?;
+        Ok(outputs
+            .iter()
+            .map(|path| {
+                MatchingPath::new(path.clone(), state.get_tup_base_dir())
+                    .get_relative_path()
+                    .to_string()
+            })
+            .collect())
     }
 
     pub fn config(&self, name: &str) -> String {
         self.parse_state
+            .borrow()
             .conf_map
             .get(name)
             .map(|x| x.cat())
             .unwrap_or_default()
     }
     pub fn get_cwd(&self) -> String {
-        self.parse_state
-            .get_cur_file_desc()
-            .get_parent_descriptor()
-            .get_path_ref()
+        let state = self.parse_state.borrow();
+        MatchingPath::new(state.get_tup_dir_desc(), state.get_tup_base_dir())
+            .get_relative_path()
             .to_string()
     }
     pub fn get_cwd_desc(&self) -> PathDescriptor {
-        self.parse_state.get_tup_dir_desc()
+        self.parse_state.borrow().get_tup_base_dir()
     }
     pub fn dir(a: &str) -> String {
         Path::new(a).parent().unwrap().to_string_lossy().to_string()
@@ -519,7 +482,7 @@ impl ConvToString for Lua {
     }
 }
 
-impl<Q: PathSearcher + 'static> UserData for TupScriptContext<Q> {
+impl<Q: PathSearcher> UserData for TupScriptContext<'_, '_, Q> {
     fn add_methods<'lua, M: UserDataMethods<Self>>(methods: &mut M) {
         methods.add_method("getconfig", |_, ctx, var: (mlua::LuaString,)| {
             let varstr = var.0.to_string_lossy().to_string();
@@ -558,13 +521,20 @@ impl<Q: PathSearcher + 'static> UserData for TupScriptContext<Q> {
                 .collect::<Vec<_>>())
         });
 
-        methods.add_method_mut("export", |_, ctx, var: (mlua::LuaString,)| {
+        methods.add_method("export", |_, ctx, var: (mlua::LuaString,)| {
             let varstr = var.0.to_string_lossy().to_string();
             ctx.export(varstr);
             Ok(())
         });
 
-        methods.add_method_mut("rule", |lua_ctx, ctx, inps1: Variadic<Value>| {
+        methods.add_method("rule", |lua_ctx, ctx, inps1: Variadic<Value>| {
+            sync_variables(
+                lua_ctx,
+                ctx.parse_state,
+                ctx.path_searcher,
+                ctx.reserved_globals,
+                ctx.variables,
+            )?;
             let mut inputs = ScriptInputBuilder::new();
             let mut outputs = ScriptOutputBuilder::new();
             let mut rulcmd = ScriptRuleCommand::new();
@@ -714,9 +684,16 @@ impl<Q: PathSearcher + 'static> UserData for TupScriptContext<Q> {
                 //Ok(())
             },
         );
-        methods.add_method_mut(
+        methods.add_method(
             "foreach_rule",
             |luactx, ctx, inps1: Variadic<Value>| -> Result<Value, mlua::Error> {
+                sync_variables(
+                    luactx,
+                    ctx.parse_state,
+                    ctx.path_searcher,
+                    ctx.reserved_globals,
+                    ctx.variables,
+                )?;
                 let mut inputs = ScriptInputBuilder::new();
                 let mut outputs = ScriptOutputBuilder::new();
                 let mut rulcmd = ScriptRuleCommand::new();
@@ -856,7 +833,7 @@ impl<Q: PathSearcher + 'static> UserData for TupScriptContext<Q> {
                 }
             },
         );
-        methods.add_method_mut("glob", |luactx, scriptctx, pattern: Value| {
+        methods.add_method("glob", |luactx, scriptctx, pattern: Value| {
             let path = if let Value::String(ref s) = pattern {
                 s.to_str().unwrap().to_string()
             } else {
@@ -870,183 +847,322 @@ impl<Q: PathSearcher + 'static> UserData for TupScriptContext<Q> {
                     .add_path_from(&scriptctx.get_cwd_desc(), &path)
                     .map_err(|e| mlua::Error::ExternalError(Arc::new(e)))?;
                 let glob_path = &GlobPath::build_from(&scriptctx.get_cwd_desc(), &p);
-                let outputs = scriptctx.get_output_handler();
+                let state = scriptctx.parse_state.borrow();
                 path_searcher
                     .discover_paths(
                         scriptctx.bo_as_mut().deref(),
-                        &outputs,
+                        state.get_outs(),
                         std::slice::from_ref(glob_path),
                         SelOptions::File,
                     )
-                    .expect("Glob expansion failed")
+                    .map_err(mlua::Error::external)?
             };
             let glob_out = luactx.create_table()?;
             let mut cnt = 1;
             for m in matching_paths {
-                glob_out.set(
-                    cnt as mlua::Integer,
-                    scriptctx
-                        .bo_as_mut()
-                        .get_path(m.path_descriptor_ref())
-                        .as_path()
-                        //m.as_path(scriptctx.bo_as_mut().deref())
-                        .to_string_lossy()
-                        .to_string(),
-                )?;
+                glob_out.set(cnt as mlua::Integer, m.get_relative_path().to_string())?;
                 cnt += 1;
             }
             Ok(glob_out)
         });
-        methods.add_method_mut(
+        methods.add_method(
             "include",
-            |luactx, scriptctx, path: Value| -> Result<(), mlua::Error> {
-                luactx
-                    .scope(|_scope| -> Result<(), mlua::Error> {
-                        let path = if let Value::String(ref s) = path {
-                            s.to_str().unwrap().to_string()
-                        } else {
-                            "".to_string()
-                        };
-                        let curdir: String = luactx.named_registry_value(CURDIR)?;
-                        let incpath = Path::new(&curdir).join(Path::new(path.as_str()));
-                        debug!("include:{}", incpath.to_string_lossy().to_string());
-                        let mut file = File::open(&incpath)?;
-                        luactx.set_named_registry_value(
-                            CURDIR,
-                            incpath
-                                .parent()
-                                .expect("parent path")
-                                .to_string_lossy()
-                                .to_string(),
-                        )?;
-                        {
-                            let root = scriptctx.get_path_searcher().get_root().to_path_buf();
-                            scriptctx.parse_state.add_path_to_tupfiles_read(
-                                incpath.strip_prefix(root).unwrap().to_path_buf(),
-                            );
-                        }
-                        let mut contents = Vec::new();
-                        file.read_to_end(&mut contents)?;
-                        luactx.load(contents.as_bytes()).exec()?;
-                        luactx.set_named_registry_value(CURDIR, curdir)?;
-                        Ok(())
-                    })
-                    .map_err(|e| mlua::Error::ExternalError(Arc::new(e)))?;
-                Ok(())
+            |luactx, scriptctx, path: String| -> Result<(), mlua::Error> {
+                let curdir: String = luactx.named_registry_value(CURDIR)?;
+                let incpath = Path::new(&curdir).join(path);
+                let contents = std::fs::read(&incpath)?;
+                let descriptor = scriptctx
+                    .bo_as_mut()
+                    .add_abs(&incpath)
+                    .map_err(mlua::Error::external)?;
+                let pushed = {
+                    let mut state = scriptctx.parse_state.borrow_mut();
+                    let line = luactx.named_registry_value(LINENO)?;
+                    state.set_loc(&Loc::new(line, 0, 0));
+                    state.add_to_tupfiles_read(&descriptor);
+                    state.push_tup(&descriptor).map_err(mlua::Error::external)?
+                };
+                luactx.set_named_registry_value(
+                    CURDIR,
+                    incpath.parent().unwrap().to_string_lossy().to_string(),
+                )?;
+                set_directory_globals(luactx, &scriptctx.parse_state.borrow())?;
+                let result = luactx
+                    .load(&contents)
+                    .set_name(incpath.to_string_lossy())
+                    .exec();
+                let restore = if pushed {
+                    scriptctx
+                        .parse_state
+                        .borrow_mut()
+                        .pop_tup()
+                        .map_err(mlua::Error::external)
+                } else {
+                    Ok(())
+                };
+                luactx.set_named_registry_value(CURDIR, curdir)?;
+                restore?;
+                set_directory_globals(luactx, &scriptctx.parse_state.borrow())?;
+                result
             },
         );
     }
 }
 
-/// main entry point for parsing Tupfile.lua
-pub(crate) fn parse_script<Q: PathSearcher + 'static>(
-    parse_state: ParseState,
-    path_searcher: Arc<RwLock<Q>>,
-) -> Result<(ResolvedRules, ParseState), Err> {
+fn parse_script_expressions(mut input: Span) -> mlua::Result<Vec<PathExpr>> {
+    let mut expressions = Vec::new();
+    while !input.is_empty() {
+        let (remaining, (parsed, delimiter)) =
+            parse_pelist_till_line_end_with_ws(input).map_err(|error| {
+                mlua::Error::runtime(format!("Invalid Lua rule expression: {error}"))
+            })?;
+        expressions.extend(parsed);
+        if delimiter != '\0' {
+            expressions.push(PathExpr::NL);
+        }
+        input = remaining;
+    }
+    Ok(expressions)
+}
+
+fn parse_script_variables(expressions: Vec<PathExpr>) -> mlua::Result<Vec<PathExpr>> {
+    let mut parsed = Vec::new();
+    for expression in expressions {
+        match expression {
+            PathExpr::Literal(value)
+                if ["$(", "@(", "&("]
+                    .iter()
+                    .any(|marker| value.contains(marker)) =>
+            {
+                parsed.extend(parse_script_expressions(Span::new(value.as_bytes()))?);
+            }
+            PathExpr::Group(prefix, name) => parsed.push(PathExpr::Group(
+                parse_script_variables(prefix)?,
+                parse_script_variables(name)?,
+            )),
+            other => parsed.push(other),
+        }
+    }
+    Ok(parsed)
+}
+
+fn set_directory_globals(lua: &Lua, state: &ParseState) -> mlua::Result<()> {
+    for name in ["TUP_CWD", "TUP_ROOT"] {
+        let value = state.expr_map.get(name).ok_or_else(|| {
+            mlua::Error::runtime(format!("Missing parser directory variable: {name}"))
+        })?;
+        lua.globals().set(name, value.cat())?;
+    }
+    Ok(())
+}
+
+fn variable_words(value: Value) -> mlua::Result<Option<Vec<String>>> {
+    match value {
+        Value::String(s) => Ok(Some(vec![s.to_str()?.to_string()])),
+        Value::Integer(n) => Ok(Some(vec![n.to_string()])),
+        Value::Number(n) => Ok(Some(vec![n.to_string()])),
+        Value::Table(table) => {
+            let len = table.raw_len();
+            for entry in table.clone().pairs::<Value, Value>() {
+                let (key, _) = entry?;
+                if !matches!(key, Value::Integer(i) if i > 0 && i as usize <= len) {
+                    return Ok(None);
+                }
+            }
+            let mut words = Vec::new();
+            for entry in table.sequence_values::<Value>() {
+                match entry? {
+                    Value::String(s) => words.push(s.to_str()?.to_string()),
+                    Value::Integer(n) => words.push(n.to_string()),
+                    Value::Number(n) => words.push(n.to_string()),
+                    _ => return Ok(None),
+                }
+            }
+            Ok(Some(words))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn sync_variables<Q: PathSearcher>(
+    lua: &Lua,
+    state: &RefCell<&mut ParseState>,
+    searcher: &Q,
+    reserved: &HashSet<String>,
+    variables: &RefCell<HashMap<String, Vec<String>>>,
+) -> mlua::Result<()> {
+    let mut state = state.borrow_mut();
+    let mut variables = variables.borrow_mut();
+    for pair in lua.globals().pairs::<String, Value>() {
+        let (name, value) = pair?;
+        if reserved.contains(&name) {
+            continue;
+        }
+        if let Some(words) = variable_words(value)? {
+            if variables.get(&name) != Some(&words) {
+                let mut expressions = Vec::new();
+                for (index, word) in words.iter().enumerate() {
+                    if index != 0 {
+                        expressions.push(PathExpr::Sp1);
+                    }
+                    expressions.push(PathExpr::Literal(word.clone()));
+                }
+                LocatedStatement::subst_assign(
+                    &mut state,
+                    searcher,
+                    &Ident::new(name.clone()),
+                    expressions,
+                    &AssignmentType::Immediate,
+                );
+                variables.insert(name, words);
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Execute a Lua file in the current include context.
+pub(crate) fn parse_script<Q: PathSearcher>(
+    parse_state: &mut ParseState,
+    path_searcher: &Q,
+    load_parent_rules: bool,
+) -> Result<Vec<LocatedStatement>, Err> {
+    parse_state.resolve_pending_rules(path_searcher)?;
     let lua = unsafe { Lua::unsafe_new() };
     let script_path = parse_state.get_cur_file().to_path_buf();
     let script_dir_desc = parse_state.get_tup_dir_desc();
     let pbuffers = parse_state.get_path_buffers();
 
-    let mut tup_script_ctx = TupScriptContext::new(parse_state, path_searcher.clone());
-    let _r = lua
-        .scope(|scope| {
-            let mut rules = Vec::new();
-            {
-                let path_searcher_read = path_searcher.deref().read();
-                for tup_rules in
-                    path_searcher_read.locate_tup_rules(&script_dir_desc, pbuffers.deref())
-                {
-                    rules.push(tup_rules.get_path_ref().clone());
-                }
-            }
-            let root = pbuffers.get_root_dir();
-            let tup_shared = scope.create_userdata_ref_mut(&mut tup_script_ctx)?;
-            lua.load_std_libs(
-                StdLib::DEBUG | StdLib::STRING | StdLib::UTF8 | StdLib::IO | StdLib::OS,
-            )?;
-            let globals = lua.globals();
-            globals.set("tup", tup_shared)?;
-            let cur_dir = script_path.parent().unwrap_or_else(|| {
-                panic!(
-                    "Could not find \
-             a parent folder for script:{:?}. Maybe missing a dot at the beginning",
-                    script_path.as_path()
-                )
-            });
-            globals.set("TUP_CWD", cur_dir.to_string_lossy().to_string())?;
-            lua.set_hook(
-                HookTriggers {
-                    every_line: true,
-                    ..Default::default()
-                },
-                |lua_context, debug| {
-                    lua_context
-                        .set_named_registry_value(LINENO, debug.current_line())
-                        .expect("could not set registry value");
-                    Ok(VmState::Yield)
-                },
-            )?;
-            lua.set_named_registry_value(CURDIR, root.join(cur_dir).to_string_lossy().to_string())?;
-            let tup_append_table = lua.create_function(|luactx, (a, b): (Value, Value)| {
-                let mut t = luactx.create_table()?;
-                if let Value::String(s) = a {
-                    t.set(1 as mlua::Integer, s)?;
-                } else if let Value::Table(t0) = a {
-                    t = t0;
-                } else if let Value::Nil = a {
-                    // keep it empty
-                } else {
-                    return Err(SyntaxError {
-                        message: "+= operator only works when the source is a table or string"
-                            .to_string(),
-                        incomplete_input: true,
-                    });
-                }
-                if let Value::String(s) = b {
-                    t.set(t.len()? + 1_i64, s)?;
-                } else if let Value::Table(t0) = b {
-                    let n1 = t.len()?;
-                    let mut n2 = 1;
-                    for pair in t0.pairs::<Value, Value>() {
-                        let (_, val) = pair?;
-                        t.set(n2 + n1, val)?;
-                        n2 += 1;
-                    }
-                } else if let Value::Nil = b {
-                    // no additions
-                } else {
-                    return Err(SyntaxError {
-                        message: "+= operator only works when the value is a table or string"
-                            .to_string(),
-                        incomplete_input: true,
-                    });
-                }
-                return Ok(Value::Table(t));
-            })?;
-            globals.set("tup_append_assignment", tup_append_table)?;
-
-            let prelude = r#"
-            realtostring = tostring
-            tostring = tup_tostring
-        "#;
-            lua.load(prelude).exec()?;
-            let mut contents = Vec::new();
-            for tup_rules in rules {
-                let mut tup_rules_file = File::open(root.join(tup_rules.as_path()))?;
-                tup_rules_file.read_to_end(&mut contents)?;
-                lua.load(contents.as_bytes()).exec()?;
-                contents.clear();
-            }
-            let mut file = File::open(root.join(script_path.as_path()))?;
-            file.read_to_end(&mut contents)?;
-            lua.load(contents.as_bytes()).exec()?;
-            Ok(())
-        })
-        .map_err(|e| crate::errors::Error::LuaError(e.to_string()))?;
-    let (arts, parse_state) = (
-        tup_script_ctx.take_resolved_rules(),
-        tup_script_ctx.take_parsed_state(),
+    let statements = RefCell::new(Vec::new());
+    let variables = RefCell::new(HashMap::new());
+    let mut reserved_globals: HashSet<String> = lua
+        .globals()
+        .pairs::<String, Value>()
+        .map(|pair| pair.map(|(key, _)| key))
+        .collect::<mlua::Result<_>>()
+        .map_err(|error| Err::LuaError(error.to_string()))?;
+    reserved_globals.extend(
+        [
+            "tup",
+            "TUP_CWD",
+            "TUP_ROOT",
+            "realtostring",
+            "tostring",
+            "tup_append_assignment",
+        ]
+        .map(str::to_owned),
     );
-    Ok((arts, parse_state))
+    let state = RefCell::new(parse_state);
+    lua.scope(|scope| {
+        let mut rules = Vec::new();
+        if load_parent_rules {
+            for tup_rules in path_searcher.locate_tup_rules(&script_dir_desc, pbuffers.deref()) {
+                rules.push(tup_rules.get_path_ref().clone());
+            }
+        }
+        let root = pbuffers.get_root_dir();
+        let tup_shared = scope.create_userdata(TupScriptContext {
+            parse_state: &state,
+            path_searcher,
+            statements: &statements,
+            reserved_globals: &reserved_globals,
+            variables: &variables,
+        })?;
+        lua.load_std_libs(StdLib::DEBUG | StdLib::STRING | StdLib::UTF8 | StdLib::IO | StdLib::OS)?;
+        let globals = lua.globals();
+        globals.set("tup", tup_shared)?;
+        let mut evaluated = state.borrow().clone();
+        for name in evaluated.get_var_keys() {
+            if reserved_globals.contains(&name) {
+                continue;
+            }
+            let value = evaluated.extract_evaluated_var(&name, path_searcher);
+            let words: Vec<String> = crate::writer::words_from_pelist(&value);
+            if words.len() > 1 {
+                globals.set(name.clone(), lua.create_sequence_from(words.clone())?)?;
+                variables.borrow_mut().insert(name, words);
+            } else {
+                let value = value.cat();
+                globals.set(name.clone(), value.clone())?;
+                variables.borrow_mut().insert(name, vec![value]);
+            }
+        }
+        {
+            let mut state = state.borrow_mut();
+            state.tup_files_read = evaluated.tup_files_read;
+            state.shell_files_written = evaluated.shell_files_written;
+        }
+        let cur_dir = script_path.parent().ok_or_else(|| {
+            mlua::Error::runtime(format!(
+                "Lua script has no parent directory: {}",
+                script_path.display()
+            ))
+        })?;
+        set_directory_globals(&lua, &state.borrow())?;
+        lua.set_hook(
+            HookTriggers {
+                every_line: true,
+                ..Default::default()
+            },
+            |lua_context, debug| {
+                lua_context.set_named_registry_value(LINENO, debug.current_line())?;
+                Ok(VmState::Continue)
+            },
+        )?;
+        lua.set_named_registry_value(CURDIR, root.join(cur_dir).to_string_lossy().to_string())?;
+        let tup_append_table = lua.create_function(|luactx, (a, b): (Value, Value)| {
+            let mut t = luactx.create_table()?;
+            if let Value::String(s) = a {
+                t.set(1 as mlua::Integer, s)?;
+            } else if let Value::Table(t0) = a {
+                t = t0;
+            } else if let Value::Nil = a {
+                // keep it empty
+            } else {
+                return Err(SyntaxError {
+                    message: "+= operator only works when the source is a table or string"
+                        .to_string(),
+                    incomplete_input: true,
+                });
+            }
+            if let Value::String(s) = b {
+                t.set(t.len()? + 1_i64, s)?;
+            } else if let Value::Table(t0) = b {
+                let n1 = t.len()?;
+                let mut n2 = 1;
+                for pair in t0.pairs::<Value, Value>() {
+                    let (_, val) = pair?;
+                    t.set(n2 + n1, val)?;
+                    n2 += 1;
+                }
+            } else if let Value::Nil = b {
+                // no additions
+            } else {
+                return Err(SyntaxError {
+                    message: "+= operator only works when the value is a table or string"
+                        .to_string(),
+                    incomplete_input: true,
+                });
+            }
+            return Ok(Value::Table(t));
+        })?;
+        globals.set("tup_append_assignment", tup_append_table)?;
+
+        let prelude = "realtostring = tostring";
+        lua.load(prelude).exec()?;
+        for tup_rules in rules {
+            let path = std::path::absolute(root.join(tup_rules.as_path()))?;
+            lua.load("return function(path) tup:include(path) end")
+                .eval::<mlua::Function>()?
+                .call::<()>(path.to_string_lossy().to_string())?;
+        }
+        let contents = std::fs::read(root.join(script_path.as_path()))?;
+        lua.load(contents.as_bytes())
+            .set_name(script_path.to_string_lossy())
+            .exec()?;
+        sync_variables(&lua, &state, path_searcher, &reserved_globals, &variables)?;
+        Ok(())
+    })
+    .map_err(|e| crate::errors::Error::LuaError(e.to_string()))?;
+    Ok(statements.into_inner())
 }

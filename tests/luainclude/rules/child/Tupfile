@@ -1,0 +1,2 @@
+include_rules
+: $(RULE_OUTPUT) |> echo %f > %o |> final.txt

@@ -1,0 +1,12 @@
+TAG := a
+LAZY = $(TAG)-lazy
+FILES := first second
+!copy = |> echo %f > %o |>
+: input.txt |> echo %f > %o |> before.txt {before}
+include ../helper.lua
+TAG := changed
+AFTER := $(LAZY)
+: $(RESULT) |> echo $(FROM_LUA) $(FILES) %f > %o |> $(AFTER).txt
+ifdef _VERSION
+$(error Lua runtime globals leaked)
+endif
