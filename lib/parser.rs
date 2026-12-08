@@ -293,12 +293,13 @@ pub(crate) fn parse_pathexpr_dollar(i: Span) -> IResult<Span, PathExpr> {
             )),
         )
         .parse(i),
-        b"$(i" | b"$(n" | b"$(p" | b"$(r" => context(
+        b"$(i" | b"$(n" | b"$(o" | b"$(p" | b"$(r" => context(
             "dollar expression (class 4)",
             // select among parsers that process dollar exprs with first char 'i'... 'r'
             alt((
                 complete(parse_pathexpr_if),
                 complete(parse_pathexpr_notdir),
+                complete(parse_pathexpr_or),
                 complete(parse_pathexpr_patsubst),
                 complete(parse_pathexpr_realpath),
                 complete(parse_pathexpr_message), // for $(info..
@@ -726,6 +727,25 @@ fn parse_pathexpr_if(i: Span) -> IResult<Span, PathExpr> {
         s,
         PathExpr::from(DollarExprs::If(condition, then_part, else_part)),
     ))
+}
+
+/// Parse $(or arg1,arg2,...) without evaluating the arguments.
+fn parse_pathexpr_or(i: Span) -> IResult<Span, PathExpr> {
+    let (s, _) = tag("$(or").parse(i)?;
+    let (mut rest, _) = parse_ws(s)?;
+    let mut args = Vec::new();
+    loop {
+        let (next, (arg, delimiter)) = combinator::verify(
+            |s| parse_pelist_till_delim_with_ws(s, ",)", BRKTOKSWS),
+            |(_, delimiter)| *delimiter != '\0',
+        )
+        .parse(rest)?;
+        args.push(arg);
+        if delimiter == ')' {
+            return Ok((next, PathExpr::from(DollarExprs::Or(args))));
+        }
+        rest = next;
+    }
 }
 
 /// parse $(stripprefix prefix, body)

@@ -153,6 +153,37 @@ fn test_parse() {
 }
 
 #[test]
+fn or_returns_first_nonempty_argument_without_evaluating_the_rest() {
+    use crate::decode::DirSearcher;
+    use crate::parser::{parse_statements_until_eof, Span};
+    use crate::statements::Cat;
+    use crate::transform::ParseState;
+    use std::path::Path;
+
+    let source = b"or := variable\n\
+        HOST := $(or $(MISSING),$(or build host,fallback),$(error unexpected evaluation))\n\
+        EMPTY := $(or $(MISSING),,$(ALSO_MISSING))\n\
+        VARIABLE := $(or)\n\
+        define choose\n\
+        $(or $(1),$(2))\n\
+        endef\n\
+        CALLED := $(eval $(call choose,,call fallback))\n";
+    let statements = parse_statements_until_eof(Span::new(source)).unwrap();
+    let mut serialized = String::new();
+    for statement in &statements {
+        crate::writer::write_statement(&mut serialized, statement, 0).unwrap();
+    }
+    let statements = parse_statements_until_eof(Span::new(serialized.as_bytes())).unwrap();
+    let mut state = ParseState::new_at(Path::new("./Tupfile"));
+    let statements = state.to_statements_in_file(statements);
+    statements.subst(&mut state, &DirSearcher::new()).unwrap();
+    assert_eq!(state.expr_map["HOST"].cat(), "build host");
+    assert_eq!(state.expr_map["EMPTY"].cat(), "");
+    assert_eq!(state.expr_map["VARIABLE"].cat(), "variable");
+    assert_eq!(state.expr_map["CALLED"].cat(), "call fallback");
+}
+
+#[test]
 fn parse_x() {
     use env_logger;
     let _ = env_logger::try_init();

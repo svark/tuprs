@@ -947,6 +947,14 @@ impl ParseState {
             .flat_map(|x| x.subst(&mut ps, path_searcher))
             .collect();
         subst_right_pe.cleanup();
+        // Keep dependency information discovered while evaluating this assignment.
+        self.tup_files_read
+            .extend(ps.tup_files_read.into_iter().skip(self.tup_files_read.len()));
+        self.shell_files_written.extend(
+            ps.shell_files_written
+                .into_iter()
+                .skip(self.shell_files_written.len()),
+        );
         debug!("eval_right: {:?}", subst_right_pe);
         subst_right_pe // even if there is single empty string with no spaces we keep it as it is
     }
@@ -1422,6 +1430,10 @@ impl DollarExprs {
                     cond, if_part, else_part
                 );
                 DExpr(DollarExprs::If(cond, if_part, else_part))
+            }
+            DollarExprs::Or(args) => {
+                let args = args.iter().map(|arg| arg.subst_callargs(m)).collect();
+                DExpr(DollarExprs::Or(args))
             }
             DollarExprs::Call(ref name, ref args) => {
                 let args: Vec<_> = args.iter().map(|x| x.subst_callargs(m)).collect();
@@ -2082,6 +2094,16 @@ impl DollarExprs {
                     log::warn!("function {} not found", func_name);
                     vec![]
                 }
+            }
+
+            DollarExprs::Or(args) => {
+                for arg in args {
+                    let value = arg.subst_pe(m, path_searcher);
+                    if !value.as_slice().cat_ref().is_empty() {
+                        return value;
+                    }
+                }
+                Vec::new()
             }
 
             DollarExprs::If(cond, then_part, else_part) => {

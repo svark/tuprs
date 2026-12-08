@@ -273,6 +273,8 @@ pub(crate) enum DollarExprs {
     FirstWord(Vec<PathExpr>),
     /// $(if cond, then, else)
     If(Vec<PathExpr>, Vec<PathExpr>, Vec<PathExpr>),
+    /// $(or arg1,arg2,...)
+    Or(Vec<Vec<PathExpr>>),
     // $(call name, arg1, arg2, ...)
     Call(Vec<PathExpr>, Vec<Vec<PathExpr>>),
     // $(shell-io ..) or $(shell-noio ..)

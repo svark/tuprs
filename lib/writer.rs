@@ -227,6 +227,16 @@ pub(crate) fn write_pathexpr<W: Write>(writer: &mut W, pathexpr: &PathExpr) -> c
                 write_pathexprs(writer, else_part)?;
                 write!(writer, ")")?;
             }
+            DollarExprs::Or(args) => {
+                write!(writer, "$(or ")?;
+                for (index, arg) in args.iter().enumerate() {
+                    if index != 0 {
+                        write!(writer, ",")?;
+                    }
+                    write_pathexprs(writer, arg)?;
+                }
+                write!(writer, ")")?;
+            }
             DollarExprs::Call(name, args) => {
                 write!(writer, "$(call ")?;
                 write_pathexprs(writer, name)?;
