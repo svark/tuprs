@@ -30,7 +30,10 @@ fn targets(rules: &ResolvedRules) -> Vec<String> {
 }
 
 fn resolve_file(file: &str) -> ParsedTupfile {
-    let mut parser = parser();
+    resolve_file_with(&mut parser(), file)
+}
+
+fn resolve_file_with(parser: &mut TupParser<DirSearcher>, file: &str) -> ParsedTupfile {
     let (sender, receiver) = unbounded();
     let path = file
         .split('\\')
@@ -43,7 +46,9 @@ fn resolve_file(file: &str) -> ParsedTupfile {
 
 #[test]
 fn lua_include_preserves_variables_rules_and_outputs() {
-    let parsed = resolve_file("a\\Tupfile");
+    let mut parser = parser();
+    let parsed = resolve_file_with(&mut parser, "a\\Tupfile");
+    let buffers = parser.read_write_buffers();
     let rules = &parsed.rules;
     let outputs = &parsed.outputs;
     assert_eq!(
@@ -59,6 +64,10 @@ fn lua_include_preserves_variables_rules_and_outputs() {
     assert_eq!(outputs.get_groups().values().next().unwrap().len(), 1);
     assert_eq!(outputs.get_bins().values().next().unwrap().len(), 1);
     let links = rules.get_resolved_links();
+    for link in &links[..3] {
+        assert_eq!(buffers.get_rule(link.get_rule_desc()).get_flags(), "p");
+    }
+    assert!(buffers.get_rule(links[3].get_rule_desc()).get_flags().is_empty());
     let exclusions = links[1].get_excluded_targets();
     assert_eq!(exclusions.len(), 1);
     assert_eq!(exclusions[0].get_file_name().to_string(), "^a-optional[.]exp$");

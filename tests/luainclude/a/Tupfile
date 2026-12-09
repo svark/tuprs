@@ -1,8 +1,8 @@
 TAG := a
 LAZY = $(TAG)-lazy
 FILES := first second
-!copy = |> echo %f > %o |>
-: input.txt |> echo %f > %o |> before.txt {before}
+!copy = |> ^ Copy %f^ echo %f > %o |>
+: input.txt |> ^p ^ echo %f > %o |> before.txt {before}
 include ../helper.lua
 TAG := changed
 AFTER := $(LAZY)

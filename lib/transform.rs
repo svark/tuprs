@@ -2685,8 +2685,14 @@ impl ExpandMacro for Link {
                     if let Some(explink) = m.rule_map.get(name.as_str()) {
                         source += explink.source.clone();
                         target += explink.target.clone();
-                        if explink.rule_formula.get_description().is_some() {
-                            desc = explink.rule_formula.description.clone();
+                        if let Some(mut expanded) = explink.rule_formula.get_description().cloned() {
+                            let presence_flag = crate::OUTPUT_PRESENCE_FLAG;
+                            if desc.as_ref().is_some_and(|d| d.flags.contains(presence_flag))
+                                && !expanded.flags.contains(presence_flag)
+                            {
+                                expanded.flags.push(presence_flag);
+                            }
+                            desc = Some(expanded);
                         }
                         let mut r = explink.rule_formula.formula.clone();
                         formulae.append(r.cleanup().strip_ws());

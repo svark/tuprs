@@ -1405,7 +1405,7 @@ fn parse_rule_flags_or_description(i: Span) -> IResult<Span, RuleDescription> {
     let (s, _) = tag("^").parse(s)?;
     let (s, c) = alt((
         value(vec![' '], complete::char(' ')),
-        many1(one_of("bcjot1")),
+        many1(one_of("bcjot1p")),
     ))
     .parse(s)?;
 

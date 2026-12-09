@@ -38,6 +38,8 @@ A wrapper for tup.definerule that performs substitutions on all parameters based
 
 If there is a single input, it can be specified as a string argument input, and a single output can be specified as string argument output. In addition to sequential, numerically indexed elements, input can contain a table at index 'extra_inputs', the elements of which are treated like normal inputs but are not used when substituting %f. Likewise, output can contain a table at index 'extra_outputs', the elements of which are treated like normal outputs but are not used when substituting %o. Be aware that you are using input and output as an argument to frule in that case, rather than inputs and outputs!
 
+Set verify_output_presence = true in the output table to verify that declared files exist after execution.
+
 The substitutions are roughly the same as the substitutions in non-Lua Tupfile rules. See the Tup manual for more information on the format patterns.
 
 If a glob character appears in an input, the input string is replaced by its glob results.
@@ -149,7 +151,7 @@ impl Default for CaretFlag {
 pub struct ScriptRuleCommand {
     display_fn: String,
     command: String,
-    // caret_flags: HashSet<CaretFlag>,
+    verify_output_presence: bool,
 }
 
 impl ScriptInputBuilder {
@@ -283,6 +285,32 @@ impl ScriptOutputBuilder {
         self.secondary_outputs.push(s.to_string().into());
         self
     }
+
+    fn add_extra_outputs(&mut self, outputs: &mlua::Table) -> mlua::Result<()> {
+        match outputs.get::<Value>("extra_outputs")? {
+            Value::String(value) => self.push_extra_output_spec(value.to_str()?.deref()),
+            Value::Table(values) => {
+                for value in values.sequence_values::<mlua::LuaString>() {
+                    self.push_extra_output_spec(value?.to_str()?.deref());
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn push_extra_output_spec(&mut self, output: &str) {
+        if let Some(start) = output.find('<') {
+            let (prefix, group) = output.split_at(start);
+            self.set_group(prefix.trim(), group.trim());
+        } else if let Some(start) = output.find('{') {
+            self.set_bin(&output[start..]);
+        } else if let Some(pattern) = output.trim().strip_prefix('^') {
+            self.push_exclude_pattern(pattern);
+        } else {
+            self.push_extra(output);
+        }
+    }
     pub(crate) fn build(self) -> Target {
         Target {
             primary: self.primary_outputs,
@@ -307,10 +335,15 @@ impl ScriptRuleCommand {
     }
     pub(crate) fn build(self) -> mlua::Result<RuleFormula> {
         let display_fn = self.display_fn;
-        let rule_display = if display_fn.is_empty() {
+        let flags = if self.verify_output_presence {
+            crate::OUTPUT_PRESENCE_FLAG.to_string()
+        } else {
+            String::new()
+        };
+        let rule_display = if display_fn.is_empty() && flags.is_empty() {
             None
         } else {
-            Some(RuleDescription::new("".to_string(), to_pelist(display_fn)))
+            Some(RuleDescription::new(flags, to_pelist(display_fn)))
         };
         let command = self.command;
         let input = Span::new(command.as_bytes());
@@ -601,30 +634,13 @@ impl<Q: PathSearcher> UserData for TupScriptContext<'_, '_, Q> {
                 });
             }
             if let Some(Value::Table(t)) = outs.first() {
+                rulcmd.verify_output_presence = t
+                    .get::<Option<bool>>("verify_output_presence")?
+                    .unwrap_or_default();
+                outputs.add_extra_outputs(t)?;
                 t.clone().pairs().for_each(|x| {
                     if let Ok((k, ref v)) = x {
                         if let Value::String(s) = &k {
-                            if s.eq("extra_outputs") {
-                                if let Value::String(s) = v {
-                                    if let Ok(out) = s.to_str() {
-                                        if let Some(bracket_pos) = out.find('<') {
-                                            let (grp_name, path_prefix) =
-                                                out.deref().take_split(bracket_pos);
-                                            outputs.set_group(path_prefix, grp_name);
-                                        } else if let Some(curl_bracket_pos) = out.find('{') {
-                                            let (bin_name, _) =
-                                                out.deref().take_split(curl_bracket_pos);
-                                            outputs.set_bin(bin_name);
-                                        } else if let Some(exclude_pattern) =
-                                            out.trim().strip_prefix('^')
-                                        {
-                                            outputs.push_exclude_pattern(exclude_pattern);
-                                        } else {
-                                            outputs.push_extra(out.deref());
-                                        }
-                                    }
-                                }
-                            }
                             if s.eq("bin") {
                                 if let Ok(out) = lua_ctx.convert_to_string(v) {
                                     outputs.set_bin(out.as_str());
@@ -763,24 +779,12 @@ impl<Q: PathSearcher> UserData for TupScriptContext<'_, '_, Q> {
                 }
 
                 if let Some(Value::Table(t)) = outs.first() {
+                    rulcmd.verify_output_presence = t
+                        .get::<Option<bool>>("verify_output_presence")?
+                        .unwrap_or_default();
+                    outputs.add_extra_outputs(t)?;
                     t.clone().pairs().for_each(|x| {
                         if let Ok((k, ref v)) = x {
-                            if let Value::String(s) = &k {
-                                if s.eq("extra_outputs") {
-                                    if let Value::String(s) = v {
-                                        if let Ok(out) = s.to_str() {
-                                            if let Some(bracket_pos) = out.find('<') {
-                                                let (grp_name, path_prefix) =
-                                                    out.deref().take_split(bracket_pos);
-                                                outputs
-                                                    .set_group(path_prefix.trim(), grp_name.trim());
-                                            } else {
-                                                outputs.push_extra(out.deref());
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                             if let Value::Integer(_) = &k {
                                 if let Value::String(s) = &v {
                                     if let Ok(out) = s.to_str() {

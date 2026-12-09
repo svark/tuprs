@@ -51,6 +51,9 @@ pub mod statements;
 pub mod transform;
 pub mod writer;
 
+/// Rule flag that checks whether declared output files are present after execution.
+pub const OUTPUT_PRESENCE_FLAG: char = 'p';
+
 #[test]
 fn test_parse() {
     use crate::buffers::PathBuffers;
