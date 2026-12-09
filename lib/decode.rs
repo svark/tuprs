@@ -1390,6 +1390,11 @@ impl ResolvedLink {
             .iter()
             .chain(self.secondary_sources.iter())
     }
+    /// Return the first primary target in declaration order.
+    pub fn first_primary_target(&self) -> Option<&PathDescriptor> {
+        self.primary_targets.first()
+    }
+
     ///  iterator over all the targets  (primary and secondary) in this link
     pub fn get_targets(
         &self,
