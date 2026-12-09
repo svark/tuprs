@@ -1079,7 +1079,10 @@ pub(crate) fn parse_script<Q: PathSearcher>(
                 continue;
             }
             let value = evaluated.extract_evaluated_var(&name, path_searcher);
-            let words: Vec<String> = crate::writer::words_from_pelist(&value);
+            let words: Vec<String> = value
+                .split(PathExpr::is_ws)
+                .map(|word| word.cat())
+                .collect();
             if words.len() > 1 {
                 globals.set(name.clone(), lua.create_sequence_from(words.clone())?)?;
                 variables.borrow_mut().insert(name, words);

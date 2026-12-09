@@ -145,6 +145,11 @@ pub trait PathDiscovery {
 /// Trait to discover paths from a source (such as a database or directory tree)
 /// Outputs from rules can be added to list of paths searched using `merge` method
 pub trait PathSearcher: PathDiscovery {
+    /// Start tracing before spawning a shell-io command.
+    fn start_shell_trace(&self) -> Result<tupetw::FileAccessTracker, tupetw::TraceError> {
+        tupetw::FileAccessTracker::start(std::process::id())
+    }
+
     /// Discover Tuprules.lua or Tuprules.tup in all parent directories of tup_cwd
     fn locate_tup_rules(
         &self,

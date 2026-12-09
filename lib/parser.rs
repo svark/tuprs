@@ -412,6 +412,7 @@ fn test_pathexpr_ref(i: Span) -> bool {
 fn parse_pathexprbasic(i: Span) -> IResult<Span, PathExpr> {
     let (s, r) = peek(take(2_usize)).parse(i)?;
     match r.as_bytes() {
+        b"$$" => tag("$$").map(|_| PathExpr::Literal("$$".to_owned())).parse(s),
         b"$(" => parse_pathexpr_dollar(s),
         b"@(" => parse_pathexpr_at(s),
         b"${" => parse_pathexpr_dollar_curl(s),
