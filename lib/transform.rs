@@ -222,7 +222,7 @@ pub(crate) struct ParseState {
     /// current state of env variables to be passed to rules for execution
     pub(crate) cur_env_desc: EnvList,
     /// Cache of statements from previously read Tupfiles
-    pub(crate) statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, StatementsInFile>>>,
+    pub(crate) statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, Arc<StatementsInFile>>>>,
     /// Buffers to store files, groups, bins, env with its id.
     pub(crate) path_buffers: Arc<BufferObjects>,
     /// tracks the context of parsing for substitutions
@@ -375,7 +375,7 @@ impl ParseState {
         conf_map: &HashMap<String, Vec<PathExpr>>,
         cur_file_desc: TupPathDescriptor,
         cur_env_desc: Vec<EnvDescriptor>,
-        statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, StatementsInFile>>>,
+        statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, Arc<StatementsInFile>>>>,
         bo: Arc<BufferObjects>,
     ) -> Self {
         let mut def_vars = HashMap::new();
@@ -782,7 +782,7 @@ impl ParseState {
     pub(crate) fn get_statements_from_cache(
         &self,
         tup_desc: &TupPathDescriptor,
-    ) -> Option<StatementsInFile> {
+    ) -> Option<Arc<StatementsInFile>> {
         let x = self.statement_cache.deref().read();
         x.get(tup_desc).cloned()
     }
@@ -953,7 +953,7 @@ impl ParseState {
     }
 
     /// Add statements to cache.
-    fn add_statements_to_cache(&mut self, tup_desc: &TupPathDescriptor, vs: StatementsInFile) {
+    fn add_statements_to_cache(&mut self, tup_desc: &TupPathDescriptor, vs: Arc<StatementsInFile>) {
         self.statement_cache
             .deref()
             .write()
@@ -974,9 +974,16 @@ impl ParseState {
     /// convert path expression list to a vector of strings after evaluating them
     fn eval_right(
         &mut self,
-        right: &Vec<PathExpr>,
+        mut right: Vec<PathExpr>,
         path_searcher: &impl PathSearcher,
     ) -> Vec<PathExpr> {
+        if right
+            .iter()
+            .all(|part| matches!(part, PathExpr::Literal(_) | PathExpr::Sp1 | PathExpr::NL))
+        {
+            right.cleanup();
+            return right;
+        }
         let mut ps = self.clone();
         ps.parse_context = Expression; // provide a local context where we can evaluate expressions,
                                        // without affecting the parent ParseState
@@ -1003,7 +1010,7 @@ impl ParseState {
         right: Vec<PathExpr>,
         path_searcher: &impl PathSearcher,
     ) {
-        let val = self.eval_right(&right, path_searcher);
+        let val = self.eval_right(right, path_searcher);
         if let Some(vals) = self.expr_map.get_mut(v) {
             debug!("append assign of {:?} over existing value:{:?}", v, val);
             if pe_value_is_non_empty(vals) {
@@ -1028,7 +1035,7 @@ impl ParseState {
         path_searcher: &impl PathSearcher,
     ) {
         debug!("assigning {:?} to {:?}", v, right);
-        let val = self.eval_right(&right, path_searcher);
+        let val = self.eval_right(right, path_searcher);
         if let Some(vals) = self.expr_map.get_mut(v) {
             debug!(
                 "overwrite {:?} having existing value:{:?} with {:?}",
@@ -2250,7 +2257,7 @@ impl DollarExprs {
                 // run sh -c over the args and process stdout
                 let mut cmd = shell(args.clone());
                 let tracker = if *track_io {
-                    tupetw::FileAccessTracker::start(std::process::id())
+                    path_searcher.start_shell_trace()
                         .map_err(|e| {
                             log::error!("{}: unable to trace shell file accesses: {}", loc, e)
                         })
@@ -2885,13 +2892,10 @@ impl LocatedStatement {
                 // this is to make sure the tup file is reparsed when the env var is set.
                 parse_state.add_env(&id);
             }
-            Statement::Import(var, envval) => {
-                if let Some(val) = envval.clone().or_else(|| std::env::var(var).ok()) {
-                    parse_state.with_path_buffers_do(|bo| {
-                        bo.add_env_var(Env::from(var.clone(), val));
-                    })
+            Statement::Import(var, default) => {
+                if let Some(value) = std::env::var(var).ok().or_else(|| default.clone()) {
+                    parse_state.assign_eager(var, vec![PathExpr::from(value)], path_searcher);
                 }
-                //newstats.push(self.clone());
             }
             Statement::Run(r) => {
                 let lstmt = LocatedStatement::new(
@@ -3292,7 +3296,7 @@ impl StatementsInFile {
 fn get_or_insert_parsed_statements(
     root: &Path,
     parse_state: &mut ParseState,
-) -> Result<StatementsInFile, Error> {
+) -> Result<Arc<StatementsInFile>, Error> {
     let tup_desc = parse_state.get_cur_file_desc().clone();
     if let Some(vs) = parse_state.get_statements_from_cache(&tup_desc) {
         debug!(
@@ -3304,7 +3308,7 @@ fn get_or_insert_parsed_statements(
         debug!("Parsing {:?}", parse_state.get_cur_file());
         let res = parse_tupfile(&root.join(parse_state.get_cur_file().as_os_str()))?;
         debug!("Got: {:?} statements", res.len());
-        let stmt_in_file = parse_state.to_statements_in_file(res);
+        let stmt_in_file = Arc::new(parse_state.to_statements_in_file(res));
         parse_state.add_statements_to_cache(&tup_desc, stmt_in_file.clone());
         Ok(stmt_in_file)
     }
@@ -3318,7 +3322,7 @@ pub struct TupParser<Q: PathSearcher + Sized + Send + 'static> {
     path_buffers: Arc<BufferObjects>,
     path_searcher: Arc<RwLock<Q>>,
     config_vars: HashMap<String, Vec<PathExpr>>,
-    statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, StatementsInFile>>>, //< cache of parsed statements for each included file
+    statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, Arc<StatementsInFile>>>>, //< cache of parsed statements for each included file
 }
 
 /// Completed parsing result, including dependencies moved from the parsing state.

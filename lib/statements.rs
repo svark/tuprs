@@ -931,42 +931,40 @@ impl CleanupPaths for Vec<PathExpr> {
         }
 
         // Perform the cleanup using fold to merge adjacent elements
-        let result = self.iter().fold(Vec::new(), |mut acc, pe| {
+        let result = self.drain(..).fold(Vec::new(), |mut acc, pe| {
             match pe {
-                PathExpr::Quoted(vs) => {
+                PathExpr::Quoted(mut vs) => {
                     if let Some(PathExpr::Quoted(last)) = acc.last_mut() {
                         // Recursively clean up the quoted vector and extend
-                        let mut vec = vs.clone();
-                        vec.cleanup();
-                        last.extend(vec);
+                        last.append(vs.cleanup());
                     } else {
-                        acc.push(pe.clone());
+                        acc.push(PathExpr::Quoted(vs));
                     }
                 }
                 PathExpr::Literal(s) => {
                     if let Some(PathExpr::Literal(last)) = acc.last_mut() {
                         // Merge with previous literal
-                        last.push_str(s);
+                        last.push_str(&s);
                     } else if !s.is_empty() {
                         // Only add non-empty literals
-                        acc.push(pe.clone());
+                        acc.push(PathExpr::Literal(s));
                     }
                 }
                 PathExpr::NL => {
                     // Avoid duplicate newlines
                     if !matches!(acc.last(), Some(PathExpr::NL)) {
-                        acc.push(pe.clone());
+                        acc.push(pe);
                     }
                 }
                 PathExpr::Sp1 => {
                     // Skip if previous is a space or newline
                     if !matches!(acc.last(), Some(PathExpr::Sp1) | Some(PathExpr::NL)) {
-                        acc.push(pe.clone());
+                        acc.push(pe);
                     }
                 }
                 _ => {
                     // Keep everything else as is
-                    acc.push(pe.clone());
+                    acc.push(pe);
                 }
             };
             acc
@@ -997,6 +995,40 @@ impl CleanupPaths for Vec<PathExpr> {
         self
     }
 }
+#[cfg(test)]
+mod cleanup_tests {
+    use super::{CleanupPaths, PathExpr};
+
+    #[test]
+    fn cleanup_merges_tokens_and_preserves_quoting() {
+        use PathExpr::{Literal, NL, Quoted, Sp1};
+
+        let mut tokens = vec![
+            Literal("left".into()),
+            Literal("right".into()),
+            Sp1,
+            Sp1,
+            Quoted(vec![Literal("a".into())]),
+            Quoted(vec![Literal("b".into()), Literal("c".into())]),
+            NL,
+            Sp1,
+            Literal(String::new()),
+        ];
+
+        tokens.cleanup();
+
+        assert_eq!(
+            tokens,
+            vec![
+                Literal("leftright".into()),
+                Sp1,
+                Quoted(vec![Literal("a".into()), Literal("bc".into())]),
+                NL,
+            ]
+        );
+    }
+}
+
 impl CleanupPaths for RuleFormula {
     fn cleanup(&mut self) -> &mut Self {
         self.formula.cleanup();
