@@ -3,7 +3,7 @@ assert(FILES[1] == "first" and FILES[2] == "second")
 local generated = tup:glob("before.txt")
 assert(#generated == 1)
 assert(generated[1] == "before.txt")
-local first = tup:rule("{before}", "!copy", TAG .. "-lua.txt")
+local first = tup:rule("{before}", "!copy", {TAG .. "-lua.txt", "^" .. TAG .. "-optional[.]exp$"})
 assert(first[1] == TAG .. "-lua.txt")
 CHAIN = first
 OUTPUT_PATTERN = "%B-next.txt"

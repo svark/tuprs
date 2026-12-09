@@ -129,7 +129,6 @@ pub struct ScriptOutputBuilder {
     secondary_outputs: Vec<PathExpr>,
     group: Option<PathExpr>,
     bin: Option<PathExpr>,
-    exclude_pattern: Option<PathExpr>,
 }
 /*
 #[derive(Debug, Clone, Hash, Eq, PartialEq)]
@@ -251,6 +250,9 @@ impl ScriptOutputBuilder {
         ScriptOutputBuilder::default()
     }
     pub fn push(&mut self, s: &str) -> &mut Self {
+        if let Some(pattern) = s.strip_prefix('^') {
+            return self.push_exclude_pattern(pattern);
+        }
         self.primary_outputs.push(s.to_string().into());
         self
     }
@@ -272,8 +274,8 @@ impl ScriptOutputBuilder {
         self
     }
 
-    pub fn set_exclude_pattern(&mut self, regex: &str) -> &mut Self {
-        self.exclude_pattern = Some(PathExpr::ExcludePattern(regex.to_owned()));
+    pub fn push_exclude_pattern(&mut self, regex: &str) -> &mut Self {
+        self.primary_outputs.push(PathExpr::ExcludePattern(regex.to_owned()));
         self
     }
 
@@ -616,7 +618,7 @@ impl<Q: PathSearcher> UserData for TupScriptContext<'_, '_, Q> {
                                         } else if let Some(exclude_pattern) =
                                             out.trim().strip_prefix('^')
                                         {
-                                            outputs.set_exclude_pattern(exclude_pattern);
+                                            outputs.push_exclude_pattern(exclude_pattern);
                                         } else {
                                             outputs.push_extra(out.deref());
                                         }

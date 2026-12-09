@@ -59,6 +59,9 @@ fn lua_include_preserves_variables_rules_and_outputs() {
     assert_eq!(outputs.get_groups().values().next().unwrap().len(), 1);
     assert_eq!(outputs.get_bins().values().next().unwrap().len(), 1);
     let links = rules.get_resolved_links();
+    let exclusions = links[1].get_excluded_targets();
+    assert_eq!(exclusions.len(), 1);
+    assert_eq!(exclusions[0].get_file_name().to_string(), "^a-optional[.]exp$");
     assert!(links[2].get_rule_desc().to_string().contains("echo a "));
     assert!(links[3]
         .get_rule_desc()
