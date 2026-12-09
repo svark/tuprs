@@ -27,7 +27,7 @@ use crate::errors::{Error as Err, Error, WrapErr};
 use crate::parser::reparse_literal_as_input;
 use crate::ruleio::{FormatReplacements, InputsAsPaths, OutputsAsPaths};
 use crate::statements::*;
-use crate::transform::{to_regex, ResolvedRules, TupParser};
+use crate::transform::{tup_pattern_regex, ResolvedRules, TupParser};
 use crate::ReadWriteBufferObjects;
 use crate::{BinDescriptor, GlobPathDescriptor, PathDescriptor, RelativeDirEntry};
 use crate::{GroupPathDescriptor, TupPathDescriptor};
@@ -2100,7 +2100,7 @@ pub fn paths_with_pattern(
         .strip_prefix("\"")
         .unwrap_or(pattern);
     let regex = if pattern.contains('%') {
-        Some(Regex::new(&to_regex(pattern)).expect("Failed to convert pattern to regex"))
+        Some(tup_pattern_regex(pattern))
     } else {
         None
     };

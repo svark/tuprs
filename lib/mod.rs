@@ -154,6 +154,28 @@ fn test_parse() {
 }
 
 #[test]
+fn eager_assignment_keeps_lazy_evaluation_local() {
+    use crate::decode::DirSearcher;
+    use crate::parser::{parse_statements_until_eof, Span};
+    use crate::statements::Cat;
+    use crate::transform::ParseState;
+    use std::path::Path;
+
+    let source = b"SOURCE := first\n\
+        DEFERRED = $(SOURCE)\n\
+        SNAPSHOT := $(DEFERRED)\n\
+        SOURCE := second\n\
+        OBSERVED := $(DEFERRED)\n";
+    let mut state = ParseState::new_at(Path::new("./Tupfile"));
+    let statements = parse_statements_until_eof(Span::new(source)).unwrap();
+    let statements = state.to_statements_in_file(statements);
+    statements.subst(&mut state, &DirSearcher::new()).unwrap();
+    assert_eq!(state.expr_map["SNAPSHOT"].cat(), "first");
+    assert_eq!(state.expr_map["OBSERVED"].cat(), "second");
+    assert!(state.func_map.contains_key("DEFERRED"));
+}
+
+#[test]
 fn or_returns_first_nonempty_argument_without_evaluating_the_rest() {
     use crate::decode::DirSearcher;
     use crate::parser::{parse_statements_until_eof, Span};

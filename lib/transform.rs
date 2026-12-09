@@ -1,5 +1,5 @@
 //! This module has data structures and methods to transform Statements to Statements with substitutions and expansions
-use std::borrow::Cow;
+use std::cell::OnceCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
@@ -209,13 +209,13 @@ impl Default for ParseContext {
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParseState {
     /// tupfile variables to be substituted
-    pub(crate) expr_map: HashMap<String, Vec<PathExpr>>,
+    pub(crate) expr_map: Arc<HashMap<String, Vec<PathExpr>>>,
     // defined functions
-    pub(crate) func_map: HashMap<String, Vec<PathExpr>>,
+    pub(crate) func_map: Arc<HashMap<String, Vec<PathExpr>>>,
     /// configuration values read from tup.config
-    pub(crate) conf_map: HashMap<String, Vec<PathExpr>>,
+    pub(crate) conf_map: Arc<HashMap<String, Vec<PathExpr>>>,
     /// Macro assignments waiting for subst
-    pub(crate) rule_map: HashMap<String, Link>,
+    pub(crate) rule_map: Arc<HashMap<String, Link>>,
     /// preload these dirs
     /// directories to search for sources (descriptor + db id)
     pub(crate) load_dirs: Vec<LoadDirEntry>,
@@ -244,10 +244,10 @@ pub(crate) struct ParseState {
     pub(crate) cur_tupfile_loc_stack: NonEmpty<TupLoc>,
     // outputs collected in current tupfile
     pub(crate) output_holder: OutputHolder,
-    pending_rules: Vec<LocatedStatement>,
-    resolved_rules: ResolvedRules,
+    pending_rules: Arc<Vec<LocatedStatement>>,
+    resolved_rules: Arc<ResolvedRules>,
     // cached list of assignment statements
-    pub(crate) assignment_cache: HashMap<TupPathDescriptor, Vec<TupLocatedStatement>>,
+    pub(crate) assignment_cache: Arc<HashMap<TupPathDescriptor, Vec<TupLocatedStatement>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -343,7 +343,7 @@ impl ParseState {
     ) -> Result<Vec<PathDescriptor>, Error> {
         let mut outputs = Vec::new();
         let tup_desc = self.get_tup_base_file();
-        for statement in std::mem::take(&mut self.pending_rules) {
+        for statement in std::mem::take(Arc::make_mut(&mut self.pending_rules)) {
             let (rules, new_outputs) = statement.resolve_paths(
                 &tup_desc,
                 path_searcher,
@@ -352,18 +352,19 @@ impl ParseState {
                 &self.tup_files_read,
             )?;
             outputs.extend(new_outputs.get_output_files().iter().cloned());
-            self.resolved_rules.extend(rules);
+            Arc::make_mut(&mut self.resolved_rules).extend(rules);
         }
         Ok(outputs)
     }
 
     fn finish(mut self, path_searcher: &impl PathSearcher) -> Result<ParsedTupfile, Error> {
         self.resolve_pending_rules(path_searcher)?;
-        for rule in &mut self.resolved_rules.resolved_links {
+        let mut rules = Arc::unwrap_or_clone(self.resolved_rules);
+        for rule in &mut rules.resolved_links {
             rule.set_tupfiles_read(&self.tup_files_read);
         }
         Ok(ParsedTupfile {
-            rules: self.resolved_rules,
+            rules,
             outputs: self.output_holder,
             tup_files_read: self.tup_files_read,
             shell_files_written: self.shell_files_written,
@@ -417,9 +418,9 @@ impl ParseState {
         tup_files_read.push(tupconfig); // tup.config is always a dependency whether it exists or not
 
         ParseState {
-            resolved_rules: ResolvedRules::new(cur_file_desc.clone()),
-            conf_map: conf_map.clone(),
-            expr_map: def_vars,
+            resolved_rules: Arc::new(ResolvedRules::new(cur_file_desc.clone())),
+            conf_map: Arc::new(conf_map.clone()),
+            expr_map: Arc::new(def_vars),
             cur_env_desc: EnvList::from(cur_env_desc),
             statement_cache: statement_cache.clone(),
             path_buffers: bo,
@@ -458,7 +459,7 @@ impl ParseState {
         let cur_file_desc = self.get_cur_file_desc().clone();
         let cached_configs = self.get_cached_config().clone();
         for cc in cached_configs.into_iter() {
-            self.assignment_cache
+            Arc::make_mut(&mut self.assignment_cache)
                 .entry(cc.0)
                 .or_default()
                 .push(TupLocatedStatement::new(
@@ -544,7 +545,10 @@ impl ParseState {
             .cloned()
             .inspect(|x| debug!("eager extract_evaluated_var: {:?}", x))
             .or_else(|| {
-                self.func_map.remove(v).map(|val| {
+                if !self.func_map.contains_key(v) {
+                    return None;
+                }
+                Arc::make_mut(&mut self.func_map).remove(v).map(|val| {
                     let evaluated_val = val.subst_pe(self, path_searcher);
                     self.assign_eager(v, evaluated_val.clone(), path_searcher);
                     evaluated_val
@@ -552,7 +556,10 @@ impl ParseState {
             })
             .inspect(|x| debug!("lazy extract_evaluated_var: {:?}", x))
             .or_else(|| {
-                self.conf_map.remove(v).map(|val| {
+                if !self.conf_map.contains_key(v) {
+                    return None;
+                }
+                Arc::make_mut(&mut self.conf_map).remove(v).map(|val| {
                     let res = val.subst_pe(self, path_searcher);
                     self.assign_eager(v, res.clone(), path_searcher);
                     res
@@ -583,14 +590,14 @@ impl ParseState {
     pub(crate) fn move_new_vars_to_conf(&mut self, old_keys: &HashSet<String>) {
         for (k, v) in self.expr_map.iter().filter(|&(k, _)| !old_keys.contains(k)) {
             debug!("adding {:?} to conf_vars with val:{:?}", k, v);
-            self.conf_map.insert(k.clone(), v.clone());
+            Arc::make_mut(&mut self.conf_map).insert(k.clone(), v.clone());
         }
         for (k, v) in self.func_map.iter().filter(|&(k, _)| !old_keys.contains(k)) {
             debug!("adding {:?} to conf_vars with val:{:?}", k, v);
-            self.conf_map.insert(k.clone(), v.clone());
+            Arc::make_mut(&mut self.conf_map).insert(k.clone(), v.clone());
         }
-        self.expr_map.retain(|k, _| old_keys.contains(k));
-        self.func_map.retain(|k, _| old_keys.contains(k));
+        Arc::make_mut(&mut self.expr_map).retain(|k, _| old_keys.contains(k));
+        Arc::make_mut(&mut self.func_map).retain(|k, _| old_keys.contains(k));
     }
     pub(crate) fn get_env_value(&self, key: &str) -> Option<String> {
         self.cur_env_desc
@@ -683,7 +690,7 @@ impl ParseState {
             }
             if do_read {
                 load_temp_config(fullpath.as_path(), self, path_searcher)?;
-                self.conf_map.insert(header_str, vec![]);
+                Arc::make_mut(&mut self.conf_map).insert(header_str, vec![]);
                 Ok(true)
             } else {
                 Ok(false)
@@ -798,7 +805,7 @@ impl ParseState {
     }
 
     pub(crate) fn replace_tup_cwd(&mut self, dir: MatchingPath) {
-        self.expr_map
+        Arc::make_mut(&mut self.expr_map)
             .insert("TUP_CWD".to_string(), vec![dir.into()]);
     }
 
@@ -808,7 +815,7 @@ impl ParseState {
             "replacing tup_root with {}",
             path_to_root_from_here.get_relative_path()
         );
-        self.expr_map
+        Arc::make_mut(&mut self.expr_map)
             .insert("TUP_ROOT".to_string(), vec![path_to_root_from_here.into()]);
         let root_but_one = dir.get_root_but_one();
         let path_to_root_but_one = MatchingPath::new(root_but_one, dir.clone());
@@ -816,7 +823,7 @@ impl ParseState {
             "replacing tup_root_but_one with {}",
             path_to_root_but_one.get_relative_path()
         );
-        self.expr_map.insert(
+        Arc::make_mut(&mut self.expr_map).insert(
             "TUP_ROOT_BUT_ONE".to_string(),
             vec![path_to_root_but_one.into()],
         );
@@ -875,8 +882,8 @@ impl ParseState {
 
         let include_path_stack = nonempty![TupLoc::new(&cur_file_desc, &Loc::default())];
         ParseState {
-            resolved_rules: ResolvedRules::new(cur_file_desc.clone()),
-            expr_map: def_vars,
+            resolved_rules: Arc::new(ResolvedRules::new(cur_file_desc.clone())),
+            expr_map: Arc::new(def_vars),
             cur_tupfile_loc_stack: include_path_stack,
             path_buffers: pbuffers,
             ..ParseState::default()
@@ -962,13 +969,13 @@ impl ParseState {
     }
 
     pub(crate) fn append_assign_lazy(&mut self, v: &str, val: Vec<PathExpr>) {
-        if let Some(vals) = self.func_map.get_mut(v) {
+        if let Some(vals) = Arc::make_mut(&mut self.func_map).get_mut(v) {
             if !vals.is_empty() {
                 vals.push(PathExpr::Sp1);
             }
             vals.extend(val);
         } else {
-            self.func_map.insert(v.to_string(), val);
+            Arc::make_mut(&mut self.func_map).insert(v.to_string(), val);
         }
     }
     /// convert path expression list to a vector of strings after evaluating them
@@ -984,9 +991,9 @@ impl ParseState {
             right.cleanup();
             return right;
         }
+        // Expression assignments are isolated. Share the maps and rules until a write needs its own copy.
         let mut ps = self.clone();
-        ps.parse_context = Expression; // provide a local context where we can evaluate expressions,
-                                       // without affecting the parent ParseState
+        ps.parse_context = Expression;
         let mut subst_right_pe: Vec<_> = right
             .iter()
             .flat_map(|x| x.subst(&mut ps, path_searcher))
@@ -1011,7 +1018,7 @@ impl ParseState {
         path_searcher: &impl PathSearcher,
     ) {
         let val = self.eval_right(right, path_searcher);
-        if let Some(vals) = self.expr_map.get_mut(v) {
+        if let Some(vals) = Arc::make_mut(&mut self.expr_map).get_mut(v) {
             debug!("append assign of {:?} over existing value:{:?}", v, val);
             if pe_value_is_non_empty(vals) {
                 vals.push(PathExpr::Sp1);
@@ -1024,7 +1031,7 @@ impl ParseState {
                 v,
                 val.cat()
             );
-            self.expr_map.insert(v.to_string(), val);
+            Arc::make_mut(&mut self.expr_map).insert(v.to_string(), val);
         }
     }
 
@@ -1036,7 +1043,7 @@ impl ParseState {
     ) {
         debug!("assigning {:?} to {:?}", v, right);
         let val = self.eval_right(right, path_searcher);
-        if let Some(vals) = self.expr_map.get_mut(v) {
+        if let Some(vals) = Arc::make_mut(&mut self.expr_map).get_mut(v) {
             debug!(
                 "overwrite {:?} having existing value:{:?} with {:?}",
                 v, vals, val
@@ -1047,12 +1054,14 @@ impl ParseState {
                 "eager assign of {:?} to \"{:?}\" with no previously set val",
                 v, val
             );
-            self.expr_map.insert(v.to_string(), val);
+            Arc::make_mut(&mut self.expr_map).insert(v.to_string(), val);
         }
-        self.func_map.remove(v);
+        if self.func_map.contains_key(v) {
+            Arc::make_mut(&mut self.func_map).remove(v);
+        }
     }
     pub(crate) fn assign_lazy(&mut self, v: &str, right: Vec<PathExpr>) {
-        if let Some(vals) = self.func_map.get_mut(v) {
+        if let Some(vals) = Arc::make_mut(&mut self.func_map).get_mut(v) {
             debug!(
                 "overwrite {:?} having existing value:{:?} with {:?}",
                 v, vals, right
@@ -1060,9 +1069,11 @@ impl ParseState {
             *vals = right;
         } else {
             debug!("no previous value for {:?} so assigning lazily", v);
-            self.func_map.insert(v.to_string(), right);
+            Arc::make_mut(&mut self.func_map).insert(v.to_string(), right);
         }
-        self.expr_map.remove(v);
+        if self.expr_map.contains_key(v) {
+            Arc::make_mut(&mut self.expr_map).remove(v);
+        }
     }
 
     pub(crate) fn append_assign(
@@ -1109,7 +1120,9 @@ impl ParseState {
     }
 
     fn clear_assignments(&mut self, cur_file_desc: TupPathDescriptor) {
-        self.assignment_cache.remove(&cur_file_desc); // remove if still exists
+        if self.assignment_cache.contains_key(&cur_file_desc) {
+            Arc::make_mut(&mut self.assignment_cache).remove(&cur_file_desc);
+        }
     }
 }
 
@@ -1322,7 +1335,22 @@ impl PathExpr {
     }
 }
 
-pub(crate) fn to_regex(pat: &str) -> String {
+pub(crate) fn tup_pattern_regex(pattern: &str) -> Arc<regex::Regex> {
+    static CACHE: OnceLock<RwLock<HashMap<String, Arc<regex::Regex>>>> = OnceLock::new();
+    let cache = CACHE.get_or_init(RwLock::default);
+    if let Some(regex) = cache.read().get(pattern) {
+        return Arc::clone(regex);
+    }
+
+    Arc::clone(
+        cache
+            .write()
+            .entry(pattern.to_owned())
+            .or_insert_with(|| Arc::new(regex::Regex::new(&to_regex(pattern)).unwrap())),
+    )
+}
+
+fn to_regex(pat: &str) -> String {
     let mut regex_pattern = String::new();
     for c in pat.chars() {
         match c {
@@ -1647,65 +1675,40 @@ impl DollarExprs {
                 result.cleanup();
                 result
             }
-            DollarExprs::Filter(ref filter, ref body) => {
+            DollarExprs::Filter(filter, body) | DollarExprs::FilterOut(filter, body) => {
                 let body = body.subst_pe(m, path_searcher);
-                let filter: Vec<PathExpr> = filter.subst_pe(m, path_searcher);
-                debug!("body:{:?} on which we filter:{:?}", body, filter);
-                let filtered_tokens = body.split(PathExpr::is_ws).filter(|&target| {
-                    if filter
-                        .iter()
-                        .any(|f| Self::pelist_check_is_match(target, f))
-                    {
-                        true
-                    } else {
-                        false
-                    }
+                let filter = filter.subst_pe(m, path_searcher);
+                let exclude = matches!(self, DollarExprs::FilterOut(..));
+                let patterns: Vec<_> = filter
+                    .iter()
+                    .filter_map(|pattern| match pattern {
+                        PathExpr::Literal(pattern) => {
+                            Some((pattern.as_str(), pattern.contains('%').then(OnceCell::new)))
+                        }
+                        _ => None,
+                    })
+                    .collect();
+
+                let filtered_tokens = body.split(PathExpr::is_ws).filter(|target| {
+                    let target = target.cat_ref();
+                    let matches = patterns.iter().any(|&(pattern, ref regex)| match regex {
+                        Some(regex) => regex
+                            .get_or_init(|| tup_pattern_regex(pattern))
+                            .is_match(&target),
+                        None => target.contains(pattern),
+                    });
+                    matches != exclude
                 });
 
-                //.collect();
-                let mut body = Vec::new();
-                let mut first = true;
-                for pe in filtered_tokens {
-                    if !first {
-                        body.push(PathExpr::Sp1);
-                    } else {
-                        first = false;
+                let mut result = Vec::new();
+                for (index, token) in filtered_tokens.enumerate() {
+                    if index != 0 {
+                        result.push(PathExpr::Sp1);
                     }
-                    body.extend(pe.iter().cloned());
+                    result.extend(token.iter().cloned());
                 }
-
-                body.cleanup();
-                debug!("Filtered body:{:?}", body);
-                body
-            }
-            DollarExprs::FilterOut(ref filter, ref body) => {
-                let body = body.subst_pe(m, path_searcher);
-                let filter: Vec<PathExpr> = filter.subst_pe(m, path_searcher);
-                debug!("body to filter-out:{:?} using pattern:{:?}", body, filter);
-                let filtered_tokens = body.split(PathExpr::is_ws).filter(|&target| {
-                    if filter
-                        .iter()
-                        .any(|f| Self::pelist_check_is_match(target, f))
-                    {
-                        false
-                    } else {
-                        true
-                    }
-                });
-                let mut first = true;
-                let mut body = Vec::new();
-                for pe in filtered_tokens {
-                    if !first {
-                        body.push(PathExpr::Sp1);
-                    } else {
-                        first = false;
-                    }
-                    body.extend(pe.iter().cloned());
-                }
-
-                body.cleanup();
-                debug!("Filtered out body:{:?}", body);
-                body
+                result.cleanup();
+                result
             }
             DollarExprs::ForEach(var, list, body) => {
                 let mut list = list.subst_pe(m, path_searcher);
@@ -1750,7 +1753,7 @@ impl DollarExprs {
                     let stmts_in_file = ps.to_statements_in_file(stmts);
 
                     let f = |s: String| {
-                        let oldval = ps.expr_map.insert(var.clone(), vec![s.clone().into()]);
+                        let oldval = Arc::make_mut(&mut ps.expr_map).insert(var.clone(), vec![s.clone().into()]);
 
                         let mut vs = DollarExprs::subst_as_statements(
                             ps,
@@ -1770,9 +1773,9 @@ impl DollarExprs {
                         debug!("$seen:{}", ps.expr_map.get("seen").unwrap_or(&vec![]).cat());
                         vs_updated.extend(vs);
                         if let Some(v) = oldval {
-                            ps.expr_map.insert(var.clone(), v);
+                            Arc::make_mut(&mut ps.expr_map).insert(var.clone(), v);
                         } else {
-                            ps.expr_map.remove(var);
+                            Arc::make_mut(&mut ps.expr_map).remove(var);
                         }
                     };
                     for_each_word_in_pelist(list, f);
@@ -2081,8 +2084,8 @@ impl DollarExprs {
                 let rep_pe = rep.subst_pe(m, path_searcher);
                 let target = target.subst_pe(m, path_searcher);
                 let words = words_from_pelist(target.as_slice());
-                let pat: String = to_regex(words_from_pelist(pat_pe.as_slice()).join(" ").as_str());
-                let pat_regex = regex::Regex::new(pat.as_str()).unwrap();
+                let pat = words_from_pelist(&pat_pe).join(" ");
+                let pat_regex = tup_pattern_regex(&pat);
                 let rep: String =
                     to_regex_replacement(words_from_pelist(rep_pe.as_slice()).join(" ").as_str());
                 debug!("pattern:{}, and its replacement:{}", pat, rep);
@@ -2395,45 +2398,6 @@ impl DollarExprs {
         }
     }
 
-    fn pelist_check_is_match(target: &[PathExpr], pattern: &PathExpr) -> bool {
-        let target_as_str = target.cat_ref();
-        debug!(
-            "finding a match for pattern:{:?} in target:{:?}",
-            pattern, target_as_str
-        );
-        Self::check_is_match(&target_as_str, pattern)
-    }
-    fn check_is_match(target_tok: &Cow<str>, pattern: &PathExpr) -> bool {
-        if let PathExpr::Literal(ref f) = pattern {
-            let pat = f.as_str();
-            if pat.contains("%") {
-                let pat_str: String = to_regex(pat);
-                debug!(
-                    "checking if glob: {:?} not matches target: {:?}",
-                    pat_str, target_tok
-                );
-                if regex::Regex::new(pat_str.as_str())
-                    .unwrap()
-                    .is_match(target_tok.as_ref())
-                {
-                    debug!(
-                        "found a match for {} in {:?}",
-                        pat_str.as_str(),
-                        target_tok.as_ref()
-                    );
-                    return true;
-                }
-            } else if target_tok.contains(pat) {
-                debug!(
-                    "found a match for pattern:{:?} in target:{:?}",
-                    pat, target_tok
-                );
-                return true;
-            }
-        }
-        false
-    }
-
     fn subst_as_statements(
         m: &mut ParseState,
         path_searcher: &impl PathSearcher,
@@ -2449,7 +2413,9 @@ impl DollarExprs {
                 e
             )
         });
-        m.pending_rules.truncate(pending_start);
+        if m.pending_rules.len() > pending_start {
+            Arc::make_mut(&mut m.pending_rules).truncate(pending_start);
+        }
         debug!("eval stmts after subst: {:?}", stmts);
         stmts.cleanup();
 
@@ -2870,7 +2836,7 @@ impl LocatedStatement {
             // just update the rule_map
             Statement::MacroRule(name, link) => {
                 let l = link.clone();
-                parse_state.rule_map.insert(name.clone(), l);
+                Arc::make_mut(&mut parse_state.rule_map).insert(name.clone(), l);
             }
             Statement::Message(v, level) => {
                 let v = v.subst_pe(parse_state, path_searcher);
@@ -2912,7 +2878,7 @@ impl LocatedStatement {
             }
             Statement::Define(name, val) => {
                 debug!("adding {} to func_map", name);
-                parse_state.func_map.insert(name.to_string(), val.clone());
+                Arc::make_mut(&mut parse_state.func_map).insert(name.to_string(), val.clone());
             }
             Statement::EvalBlock(body) => {
                 return self.subst_eval_block(parse_state, path_searcher, body);
@@ -2998,7 +2964,7 @@ impl LocatedStatement {
             loc,
         );
         if !parse_state.is_in_expression() {
-            parse_state.pending_rules.push(statement.clone());
+            Arc::make_mut(&mut parse_state.pending_rules).push(statement.clone());
         }
         Ok(StatementsInFile::new_current(statement))
     }
@@ -3786,7 +3752,7 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
         //     @(TUP_ARCH)
         //     TUP_ARCH is another special @-variable. If CONFIG_TUP_ARCH is not set in the tup.config file, it has a default value according to the processor architecture that tup itself was compiled in. Currently the default value is one of "i386", "x86_64", "powerpc", "powerpc64", "ia64", "alpha", "sparc", "arm64", or "arm".
 
-        let conf_vars = &mut parse_state.conf_map;
+        let conf_vars = Arc::make_mut(&mut parse_state.conf_map);
         if !conf_vars.contains_key("TUP_PLATFORM") {
             conf_vars.insert("TUP_PLATFORM".to_owned(), vec![get_platform().into()]);
         }
@@ -3978,6 +3944,19 @@ pub fn locate_file<P: AsRef<Path>>(
     None
 }
 
+#[cfg(test)]
+#[test]
+fn tup_pattern_regex_is_shared_across_threads() {
+    let regexes = std::thread::scope(|scope| {
+        let first = scope.spawn(|| tup_pattern_regex("bench%.cache-test"));
+        let second = scope.spawn(|| tup_pattern_regex("bench%.cache-test"));
+        (first.join().unwrap(), second.join().unwrap())
+    });
+    assert!(Arc::ptr_eq(&regexes.0, &regexes.1));
+    assert!(regexes.0.is_match("bench1.cache-test"));
+    assert!(!regexes.0.is_match("bench1Xcache-test"));
+}
+
 /// functions for testing transformations
 pub mod testing {
     use crate::decode::DirSearcher;
@@ -3989,12 +3968,12 @@ pub mod testing {
     use crate::TupPathDescriptor;
     use log::debug;
     use std::collections::HashMap;
-    use std::path::Path;
+    use std::{path::Path, sync::Arc};
 
     /// Holds parse state variables (eager and lazily assigned)
     pub struct Vars {
-        expr_map: HashMap<String, Vec<PathExpr>>,
-        func_map: HashMap<String, Vec<PathExpr>>,
+        expr_map: Arc<HashMap<String, Vec<PathExpr>>>,
+        func_map: Arc<HashMap<String, Vec<PathExpr>>>,
     }
 
     impl Vars {
@@ -4051,7 +4030,7 @@ pub mod testing {
         debug!("statements:{:?} in file:{:?}", statements, filename);
         let mut parse_state = ParseState::new_at(filename);
         //parse_state.set_cwd(filename).unwrap();
-        parse_state.conf_map = conf_map;
+        parse_state.conf_map = Arc::new(conf_map);
 
         let stmts = parse_state.to_statements_in_file(statements);
         let mut v = Vec::new();
@@ -4064,7 +4043,7 @@ pub mod testing {
             Ok(())
         })?;
         v.cleanup();
-        Ok((v, parse_state.conf_map))
+        Ok((v, Arc::unwrap_or_clone(parse_state.conf_map)))
     }
 }
 
