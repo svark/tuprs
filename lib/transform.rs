@@ -2741,19 +2741,6 @@ pub(crate) fn load_temp_config(
     Ok(())
 }
 
-impl SubstPEs for Link {
-    type Output = Self;
-    /// recursively substitute variables inside a link
-    fn subst_pe(&self, m: &mut ParseState, path_searcher: &impl PathSearcher) -> Self::Output {
-        Link {
-            source: self.source.subst_pe(m, path_searcher),
-            target: self.target.subst_pe(m, path_searcher),
-            rule_formula: self.rule_formula.subst_pe(m, path_searcher),
-            pos: m.get_include_trail(),
-        }
-    }
-}
-
 impl SubstPEs for EqCond {
     type Output = Self;
     fn subst_pe(&self, m: &mut ParseState, path_searcher: &impl PathSearcher) -> Self::Output
@@ -2965,10 +2952,14 @@ impl LocatedStatement {
             .into_iter()
             .map(|d| d.pd.clone())
             .collect();
-        let statement = LocatedStatement::new(
-            Statement::Rule(l.subst_pe(parse_state, path_searcher), env_desc, load_dirs),
-            loc,
-        );
+        l.source = l.source.subst_pe(parse_state, path_searcher);
+        if l.source.for_each && l.source.primary.iter().all(PathExpr::is_ws) {
+            return Ok(StatementsInFile::default());
+        }
+        l.target = l.target.subst_pe(parse_state, path_searcher);
+        l.rule_formula = l.rule_formula.subst_pe(parse_state, path_searcher);
+        l.pos = parse_state.get_include_trail();
+        let statement = LocatedStatement::new(Statement::Rule(l, env_desc, load_dirs), loc);
         if !parse_state.is_in_expression() {
             Arc::make_mut(&mut parse_state.pending_rules).push(statement.clone());
         }
