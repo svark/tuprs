@@ -142,9 +142,12 @@ fn close_bracket(s: char) -> char {
 }
 
 fn parse_pathexpr_ref_raw(schar: char, input: Span) -> IResult<Span, String> {
-    let (s, _) = alt((tag("$"), tag("@"))).parse(input)?;
+    let (s, _sigil) = tag("$").parse(input)?;
     let (s, _) = complete::char(schar).parse(s)?;
-    let (s, r) = context("dollar expression name", cut(take_while(is_ident_perc))).parse(s)?;
+    let (s, r) = {
+        // Keep padding in the lookup key. A spaced reference is a different name.
+        combinator::recognize((space0, take_while(is_ident_perc), space0)).parse(s)?
+    };
     let (s, _) = complete::char(close_bracket(schar)).parse(s)?;
     let raw = std::str::from_utf8(r.as_bytes()).expect("failed to decode name as utf8");
     log::debug!("parsed $({})", raw);
@@ -690,6 +693,8 @@ fn parse_pathexpr_grep_files(i: Span) -> IResult<Span, PathExpr> {
     let (s, _) = parse_ws(s)?;
     let (s, _) = many0(delimited(tag("-"), anychar, sp1)).parse(s)?;
     let (s, pattern) = cut(context("parsing grep pattern", parse_quote)).parse(s)?;
+    let (s, _) = opt(parse_ws).parse(s)?;
+    let (s, _) = opt(tag(",")).parse(s)?;
     let (s, _) = opt(parse_ws).parse(s)?;
     let (s, (glob, _end)) = cut(context("parsing file globs", |s| {
         parse_pelist_till_delim_with_ws(s, ")", &BRKTOKSWS)

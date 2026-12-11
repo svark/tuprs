@@ -229,6 +229,7 @@ pub(crate) struct ParseState {
     pub(crate) parse_context: ParseContext,
     /// history of included files parsed so far
     pub(crate) tup_files_read: Vec<TupPathDescriptor>,
+    grep_globs_read: Vec<GlobPathDescriptor>,
     /// Files written by shell substitutions while parsing this Tupfile.
     pub(crate) shell_files_written: Vec<PathDescriptor>,
     /// cached config information that stores substituted parse state to a config file
@@ -360,6 +361,7 @@ impl ParseState {
     fn finish(mut self, path_searcher: &impl PathSearcher) -> Result<ParsedTupfile, Error> {
         self.resolve_pending_rules(path_searcher)?;
         let mut rules = Arc::unwrap_or_clone(self.resolved_rules);
+        rules.globs_read.extend(self.grep_globs_read);
         for rule in &mut rules.resolved_links {
             rule.set_tupfiles_read(&self.tup_files_read);
         }
@@ -1002,6 +1004,11 @@ impl ParseState {
         // Keep dependency information discovered while evaluating this assignment.
         self.tup_files_read
             .extend(ps.tup_files_read.into_iter().skip(self.tup_files_read.len()));
+        self.grep_globs_read.extend(
+            ps.grep_globs_read
+                .into_iter()
+                .skip(self.grep_globs_read.len()),
+        );
         self.shell_files_written.extend(
             ps.shell_files_written
                 .into_iter()
@@ -1372,18 +1379,6 @@ fn to_regex(pat: &str) -> String {
     regex_pattern.push('$');
     debug!("formed regex: {} from {}", regex_pattern, pat);
     regex_pattern
-}
-
-/// Discover paths that match glob pattern and have pattern in its contents
-/// Used to discover that match pattern in during subst-ing the pe `DollarExprs::GrepFiles`
-fn discover_paths_with_pattern(
-    psx: &impl PathSearcher,
-    path_buffers: &BufferObjects,
-    glob: &[GlobPath],
-    pattern: &str,
-) -> Result<Vec<MatchingPath>, Error> {
-    let paths = psx.discover_non_outputs(path_buffers, glob, SelOptions::File)?;
-    paths_with_pattern(psx.get_root(), &pattern, paths)
 }
 
 fn to_regex_replacement(pat: &str) -> String {
@@ -2346,40 +2341,48 @@ impl DollarExprs {
                 vec![PathExpr::from(outstr)]
             }
             DollarExprs::GrepFiles(pattern, glob_pattern) => {
-                // grep for pattern in files matching glob_pattern in dirs
-                let pattern = pattern.subst_pe(m, path_searcher);
-                let glob_pattern = glob_pattern.subst_pe(m, path_searcher);
-                let pattern = pattern.cat();
-                let glob_pattern = glob_pattern.cat();
-                let mut glob_paths = Vec::new();
-                let tup_cwd = m.get_tup_dir_desc();
-                let paths = m.with_path_buffers_do(|path_buffers_mut| {
-                    let dirid = tup_cwd;
-                    let p = m
-                        .path_buffers
-                        .add_path_from(&dirid, glob_pattern.as_str())
-                        .unwrap_or_else(|e| {
-                            panic!("failed to add path from {:?} due to {}", dirid, e);
-                        });
-                    let glob_path = GlobPath::build_from(&dirid, &p);
-                    glob_paths.push(glob_path); // other directories in which to look for paths
-
-                    let paths = discover_paths_with_pattern(
-                        path_searcher,
-                        path_buffers_mut,
-                        glob_paths.as_slice(),
-                        pattern.as_str(),
-                    )
-                    .unwrap_or_else(|e| {
-                        log::warn!("Error while globbing {:?}: {}", glob_paths, e);
-                        vec![]
+                let pattern = pattern.subst_pe(m, path_searcher).cat();
+                let glob_pattern = glob_pattern.subst_pe(m, path_searcher).cat();
+                let tup_dir = m.get_tup_base_dir();
+                let Ok(path) = m.path_buffers.add_path_from(&tup_dir, glob_pattern.as_str()) else {
+                    log::warn!("Invalid grep-files glob {glob_pattern:?}");
+                    return Vec::new();
+                };
+                let glob_path = GlobPath::build_from(&tup_dir, &path);
+                if glob_path.has_glob_pattern() {
+                    m.grep_globs_read.push(glob_path.get_glob_path_desc());
+                } else {
+                    m.add_to_tupfiles_read(&path);
+                }
+                let paths = match path_searcher.discover_non_outputs(
+                    m.path_buffers.as_ref(),
+                    std::slice::from_ref(&glob_path),
+                    SelOptions::File,
+                ) {
+                    Ok(paths) => paths,
+                    Err(error) if error.is_no_glob_matches() => Vec::new(),
+                    Err(error) => {
+                        log::warn!("Error while globbing {glob_path:?}: {error}");
+                        return Vec::new();
+                    }
+                };
+                // An edit to a currently unmatched file can make it match.
+                for path in &paths {
+                    m.add_to_tupfiles_read(path.path_descriptor_ref());
+                }
+                let matches = paths_with_pattern(path_searcher.get_root(), &pattern, paths)
+                    .unwrap_or_else(|error| {
+                        log::warn!("Error while searching {glob_path:?}: {error}");
+                        Vec::new()
                     });
-                    paths
-                });
-                paths
-                    .into_iter()
-                    .map(|x| PathExpr::DeGlob(x))
-                    .collect::<Vec<_>>()
+                let mut result = Vec::new();
+                for path in matches {
+                    if !result.is_empty() {
+                        result.push(PathExpr::Sp1);
+                    }
+                    result.push(PathExpr::DeGlob(path));
+                }
+                result
             }
             DollarExprs::Message(msg, l) => {
                 let msg = msg.subst_pe(m, path_searcher);
