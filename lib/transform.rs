@@ -362,6 +362,8 @@ impl ParseState {
         self.resolve_pending_rules(path_searcher)?;
         let mut rules = Arc::unwrap_or_clone(self.resolved_rules);
         rules.globs_read.extend(self.grep_globs_read);
+        rules.globs_read.sort();
+        rules.globs_read.dedup();
         for rule in &mut rules.resolved_links {
             rule.set_tupfiles_read(&self.tup_files_read);
         }
@@ -1448,6 +1450,7 @@ impl DollarExprs {
                 let text = text.subst_callargs(m);
                 DExpr(DollarExprs::FindString(needle, text))
             }
+            DollarExprs::Tree(dir) => DExpr(DollarExprs::Tree(dir.subst_callargs(m))),
             DollarExprs::WildCard(ref glob) => {
                 let glob = glob.subst_callargs(m);
                 DExpr(DollarExprs::WildCard(glob))
@@ -1792,6 +1795,10 @@ impl DollarExprs {
                 .unwrap_or_default()
             }
 
+            // Keep the roots paired until the resolver can discover the source files.
+            DollarExprs::Tree(dir) => {
+                vec![DExpr(DollarExprs::Tree(dir.subst_pe(m, path_searcher)))]
+            }
             DollarExprs::WildCard(glob) => {
                 // wild cards are not expanded in the substitution phase
 
@@ -2689,11 +2696,12 @@ impl ExpandMacro for Link {
                         source += explink.source.clone();
                         target += explink.target.clone();
                         if let Some(mut expanded) = explink.rule_formula.get_description().cloned() {
-                            let presence_flag = crate::OUTPUT_PRESENCE_FLAG;
-                            if desc.as_ref().is_some_and(|d| d.flags.contains(presence_flag))
-                                && !expanded.flags.contains(presence_flag)
-                            {
-                                expanded.flags.push(presence_flag);
+                            for flag in [crate::OUTPUT_PRESENCE_FLAG, crate::INSTALL_FLAG] {
+                                if desc.as_ref().is_some_and(|d| d.flags.contains(flag))
+                                    && !expanded.flags.contains(flag)
+                                {
+                                    expanded.flags.push(flag);
+                                }
                             }
                             desc = Some(expanded);
                         }
@@ -3380,6 +3388,7 @@ impl ResolvedRules {
                 .append(&mut resolved_rules.resolved_links);
             self.resolved_tasks
                 .append(&mut resolved_rules.resolved_tasks);
+            self.globs_read.append(&mut resolved_rules.globs_read);
             true
         } else {
             false

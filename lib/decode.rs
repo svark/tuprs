@@ -1242,6 +1242,7 @@ impl DecodeOutputPlaceHolders for RuleFormula {
 fn get_deglobbed_rule(
     rule_ctx: &RuleContext,
     primary_deglobbed_inps: &[InputResolvedType],
+    tree_targets: Option<Vec<OutputType>>,
     path_buffers: &impl PathBuffers,
     env: &EnvList,
 ) -> Result<ResolvedLink, Err> {
@@ -1260,7 +1261,8 @@ fn get_deglobbed_rule(
     let mut decoded_target =
         t.decode_input_place_holders(&input_as_paths, &secondary_inputs_as_paths);
     let excluded_targets = excluded_patterns(tup_cwd, &decoded_target.primary, path_buffers);
-    let pp = paths_from_exprs(tup_cwd, &decoded_target.primary, path_buffers);
+    let pp = tree_targets
+        .unwrap_or_else(|| paths_from_exprs(tup_cwd, &decoded_target.primary, path_buffers));
 
     let df = |x: &OutputType| x.get_id().clone();
     let output_as_paths = OutputsAsPaths::new(pp.iter().map(df).collect(), rule_ref.clone());
@@ -1588,20 +1590,11 @@ impl GatherOutputs for ResolvedLink {
         children
             .as_mut_slice()
             .sort_by(|x, y| x.parent_pd.cmp(&y.parent_pd));
-        let mut slice = children.as_slice();
-        while !slice.is_empty() {
-            let pp = slice.first().unwrap();
-            let mut prev = slice;
-            if let Some(r) = slice[1..]
-                .iter()
-                .enumerate()
-                .find(|x| x.1.parent_pd.ne(&pp.parent_pd))
-            {
-                (prev, slice) = slice.split_at(r.0 + 1);
-            } else {
-                slice = &slice[1..]
-            }
-            output_handler.add_children(&pp.parent_pd, prev.iter().map(|x| x.pd.clone()).collect());
+        for siblings in children.chunk_by(|a, b| a.parent_pd == b.parent_pd) {
+            output_handler.add_children(
+                &siblings[0].parent_pd,
+                siblings.iter().map(|x| x.pd.clone()).collect(),
+            );
         }
         for path_desc in self.primary_targets.iter() {
             if let Some(ref group_desc) = self.group {
@@ -1799,7 +1792,113 @@ impl<'a, 'c, 'd> RuleContext<'a, 'c, 'd> {
     }
 }
 
-/// deglob rule statement into multiple deglobbed rules, gather deglobbed targets to put in bins/groups
+/// A single command with one output per source file, including on the first build.
+struct TreeCopy {
+    glob: GlobPathDescriptor,
+    inputs: Vec<InputResolvedType>,
+    targets: Vec<OutputType>,
+}
+
+impl TreeCopy {
+    fn root(
+        exprs: &[PathExpr],
+        cwd: &PathDescriptor,
+        buffers: &impl PathBuffers,
+    ) -> Result<PathDescriptor, Error> {
+        let [PathExpr::DollarExprs(DollarExprs::Tree(dir))] = exprs else {
+            return Err(Error::PathSearchError(
+                "use one $(tree DIR) as the primary input and one as the primary output".into(),
+            ));
+        };
+        let dir = dir.cat();
+        let dir = dir.trim();
+        let path = buffers.add_path_from(cwd, dir)?;
+        if dir.is_empty() || GlobPath::path_has_glob(path.clone()) {
+            return Err(Error::PathSearchError(
+                "$(tree DIR) requires a nonempty directory path without globs".into(),
+            ));
+        }
+        Ok(path)
+    }
+
+    fn resolve(
+        source: &Source,
+        target: &Target,
+        cwd: &PathDescriptor,
+        searcher: &impl PathSearcher,
+        buffers: &impl PathBuffers,
+        outputs: &impl OutputHandler,
+    ) -> Result<Option<Self>, Error> {
+        let is_tree = |pe: &PathExpr| matches!(pe, PathExpr::DollarExprs(DollarExprs::Tree(_)));
+        let secondary_tree = source
+            .secondary
+            .iter()
+            .chain(&target.secondary)
+            .any(is_tree);
+        if !secondary_tree && !source.primary.iter().chain(&target.primary).any(is_tree) {
+            return Ok(None);
+        }
+        if secondary_tree || source.for_each {
+            return Err(Error::PathSearchError(
+                "$(tree DIR) requires primary inputs and outputs without foreach".into(),
+            ));
+        }
+        let src = Self::root(&source.primary, cwd, buffers)?;
+        let dst = Self::root(&target.primary, cwd, buffers)?;
+        let prefix = buffers.get_path_ref(&src);
+        if buffers.get_path_ref(&dst).starts_with(prefix) {
+            return Err(Error::PathSearchError(
+                "a tree destination cannot be inside its source".into(),
+            ));
+        }
+
+        let glob = buffers.add_path_from(&src, "**/*")?;
+        let pattern = GlobPath::build_from(cwd, &glob);
+        let mut files = match searcher.discover_non_outputs(
+            buffers,
+            std::slice::from_ref(&pattern),
+            SelOptions::File,
+        ) {
+            Ok(files) => files,
+            Err(Error::NoGlobMatches(_)) => Vec::new(),
+            Err(e) => return Err(e),
+        };
+        // Earlier rules can contribute files that haven't been built yet.
+        for path in outputs.get_output_files().iter() {
+            let name = buffers.get_path_ref(path);
+            if name.starts_with(prefix) && path != &src {
+                files.push(MatchingPath::with_captures(
+                    path.clone(),
+                    &glob,
+                    pattern.group(name),
+                    cwd.clone(),
+                ));
+            }
+        }
+        if files.is_empty() && !searcher.is_dir(&src).0 {
+            return Err(Error::PathSearchError(format!(
+                "missing tree directory {src}"
+            )));
+        }
+        files.sort_by(|a, b| a.get_path_ref().cmp(b.get_path_ref()));
+        files.dedup_by(|a, b| a.path_descriptor_ref() == b.path_descriptor_ref());
+        let mut targets = Vec::with_capacity(files.len());
+        for file in &files {
+            let relative = file
+                .get_path_ref()
+                .strip_prefix(prefix)
+                .map_err(|_| Error::PathSearchError(format!("{file} is outside tree {src}")))?;
+            targets.push(OutputType::new(buffers.add_path_from(&dst, relative)?));
+        }
+        Ok(Some(Self {
+            glob,
+            inputs: files.into_iter().map(InputResolvedType::Deglob).collect(),
+            targets,
+        }))
+    }
+}
+
+/// Expand rule inputs and collect the resulting outputs in bins and groups.
 impl LocatedStatement {
     pub(crate) fn resolve_paths(
         &self,
@@ -1835,11 +1934,6 @@ impl LocatedStatement {
             loc: _,
         } = self
         {
-            let mut reparsed_primary = Vec::new();
-            for primary in s.primary.split(PathExpr::is_ws) {
-                combine_into_rule_inp(primary, &mut reparsed_primary);
-            }
-            reparsed_primary.pop();
             let mut reparsed_secondary = Vec::new();
             for secondary in s.secondary.split(PathExpr::is_ws) {
                 combine_into_rule_inp(secondary, &mut reparsed_secondary);
@@ -1847,16 +1941,38 @@ impl LocatedStatement {
             reparsed_secondary.pop();
 
             let rule_ref = path_buffers.add_rule_pos(rule_position);
-            let mut inpdec = reparsed_primary
-                .decode(
-                    &tup_cwd,
-                    path_searcher,
-                    path_buffers,
-                    output_holder,
-                    &rule_ref,
-                    &search_dirs,
-                )
-                .wrap_err("Parsing primary inputs of rule")?;
+            let tree =
+                TreeCopy::resolve(s, t, &tup_cwd, path_searcher, path_buffers, output_holder)
+                    .map_err(|e| {
+                        Error::with_context(e, format!("Resolving tree copy at {rule_ref}"))
+                    })?;
+            let (mut inpdec, tree_targets) = if let Some(tree) = tree {
+                // Keep watching an empty tree so the first file creates a rule.
+                globs_read.push(tree.glob);
+                (tree.inputs, Some(tree.targets))
+            } else {
+                let mut reparsed_primary = Vec::new();
+                for primary in s.primary.split(PathExpr::is_ws) {
+                    combine_into_rule_inp(primary, &mut reparsed_primary);
+                }
+                reparsed_primary.pop();
+                let inputs = reparsed_primary
+                    .decode(
+                        &tup_cwd,
+                        path_searcher,
+                        path_buffers,
+                        output_holder,
+                        &rule_ref,
+                        search_dirs,
+                    )
+                    .wrap_err("Parsing primary inputs of rule")?;
+                globs_read.extend(
+                    inputs
+                        .iter()
+                        .filter_map(InputResolvedType::get_glob_path_desc),
+                );
+                (inputs, None)
+            };
             let mut unique_deglobbed = HashSet::new();
             let secondinpdec = reparsed_secondary
                 .decode(
@@ -1878,9 +1994,6 @@ impl LocatedStatement {
                 tupfiles_read: tupfiles_read.as_slice(),
             };
             let for_each = s.for_each;
-            for input_glob_desc in inpdec.iter().filter_map(|x| x.get_glob_path_desc()) {
-                globs_read.push(input_glob_desc);
-            }
             inpdec.retain_mut(|x| {
                 if let Some(mp) = x.get_resolved_path_desc() {
                     if !unique_deglobbed.insert(mp.clone()) {
@@ -1903,6 +2016,7 @@ impl LocatedStatement {
                     let delink = get_deglobbed_rule(
                         &resolver,
                         core::slice::from_ref(&input),
+                        None,
                         path_buffers,
                         env,
                     )
@@ -1912,10 +2026,11 @@ impl LocatedStatement {
                         .wrap_err("Gathering outputs of rule")?;
                     deglobbed.push(delink);
                 }
-            } else if !inpdec.is_empty() || !secondinpdec.is_empty() {
+            } else if !inpdec.is_empty() || (tree_targets.is_none() && !secondinpdec.is_empty()) {
                 debug!("Resolving rule {:?} at {:?}", rule_ref, tup_cwd);
-                let delink = get_deglobbed_rule(&resolver, inpdec.as_slice(), path_buffers, env)
-                    .wrap_err("Deglobbing rule")?;
+                let delink =
+                    get_deglobbed_rule(&resolver, &inpdec, tree_targets, path_buffers, env)
+                        .wrap_err("Deglobbing rule")?;
                 debug!("Resolved link: {:?}", delink.get_rule_desc().get_name());
                 delink
                     .gather_outputs(&mut output, path_buffers)
@@ -2038,7 +2153,7 @@ impl ResolvePaths for StatementsInFile {
                     stmt, tup_desc
                 ))?;
             debug!("{:?}", art);
-            if !art.is_empty() {
+            if !art.is_empty() || !art.get_globs_read().is_empty() {
                 resolved_rules.extend(art);
             } else {
                 log::warn!(

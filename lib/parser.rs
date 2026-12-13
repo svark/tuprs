@@ -311,7 +311,7 @@ pub(crate) fn parse_pathexpr_dollar(i: Span) -> IResult<Span, PathExpr> {
         )
         .parse(i),
 
-        b"$(s" | b"$(w" => context(
+        b"$(s" | b"$(t" | b"$(w" => context(
             "dollar expression (class 5)",
             //  select among parsers that process dollar exprs with first char 's'... 'w'
             alt((
@@ -319,6 +319,7 @@ pub(crate) fn parse_pathexpr_dollar(i: Span) -> IResult<Span, PathExpr> {
                 complete(parse_pathexpr_subst),
                 complete(parse_pathexpr_shell),
                 complete(parse_pathexpr_stripprefix),
+                complete(parse_pathexpr_tree),
                 complete(parse_pathexpr_word),
                 complete(parse_pathexpr_wildcard),
                 complete(parse_pathexpr_message), // for $(warning.. or $(warn..
@@ -596,6 +597,13 @@ fn parse_pathexpr_call(i: Span) -> IResult<Span, PathExpr> {
     }
     log::debug!("parsed call var {:?} with params: {:?}", var, params);
     Ok((rest, PathExpr::from(DollarExprs::Call(var, params))))
+}
+
+fn parse_pathexpr_tree(i: Span) -> IResult<Span, PathExpr> {
+    let (s, _) = tag("$(tree").parse(i)?;
+    let (s, _) = parse_ws(s)?;
+    let (s, (dir, _)) = many_till(|i| parse_pathexpr_ws(i, ")", BRKTOKSWS), tag(")")).parse(s)?;
+    Ok((s, PathExpr::from(DollarExprs::Tree(dir))))
 }
 
 /// parse wild card $(wildcard pattern...)
@@ -1544,9 +1552,9 @@ fn parse_primary_output0(i: Span) -> IResult<Span, (Vec<PathExpr>, bool)> {
 }
 
 /// parse a rule expression of the form
-/// : \[foreach\] \[inputs\] \[ \| order-only inputs\] \|\> command \|\> \[outputs\] \[ | extra outputs\] \[exclusions\] \[<group>\] \[{bin}\]
+/// \[install\] : \[foreach\] \[inputs\] \[ \| order-only inputs\] \|\> command \|\> \[outputs\] \[ | extra outputs\] \[exclusions\] \[<group>\] \[{bin}\]
 pub(crate) fn parse_rule(i: Span) -> IResult<Span, LocatedStatement> {
-    let s = i;
+    let (s, install) = opt(terminated(tag("install"), space0)).parse(i)?;
     let (s, _) = tag(":").parse(s)?;
     log::debug!("parsing rule expression at line:{}", i.location_line());
     let (s, _) = opt(sp1).parse(s)?;
@@ -1564,7 +1572,14 @@ pub(crate) fn parse_rule(i: Span) -> IResult<Span, LocatedStatement> {
     };
     let (s, _) = tag(">").parse(s)?;
     let (s, _) = opt(sp1).parse(s)?;
-    let (s, rule_formula) = context("rule formula", cut(parse_rule_gut)).parse(s)?;
+    let (s, mut rule_formula) = context("rule formula", cut(parse_rule_gut)).parse(s)?;
+    if install.is_some() {
+        rule_formula
+            .description
+            .get_or_insert_default()
+            .flags
+            .push(crate::INSTALL_FLAG);
+    }
     let (s, _) = tag(">").parse(s)?;
     let (s, _) = opt(sp1).parse(s)?;
     // read until "|" or lineending
@@ -1613,6 +1628,29 @@ pub(crate) fn parse_rule(i: Span) -> IResult<Span, LocatedStatement> {
         )
             .into(),
     ))
+}
+
+#[test]
+fn install_prefix_round_trips_with_and_without_a_description() {
+    for (input, flags, display) in [
+        ("install : app |> cp %f %o |> bin/%b\n", "i", ""),
+        (
+            "install : foreach *.exe |> ^p Copy %f^ cp %f %o |> bin/%b\n",
+            "pi",
+            "Copy %f",
+        ),
+        (": app |> cp %f %o |> bin/%b\n", "", ""),
+    ] {
+        let (_, statement) = parse_statement(Span::new(input.as_bytes())).unwrap();
+        let rendered = crate::writer::convert_to_str(&vec![statement]);
+        assert_eq!(rendered[0].starts_with("install :"), flags.contains('i'));
+        let (_, parsed) = parse_statement(Span::new(rendered[0].as_bytes())).unwrap();
+        let Statement::Rule(link, ..) = parsed.statement else {
+            panic!("expected a rule");
+        };
+        assert_eq!(link.rule_formula.get_flags(), flags);
+        assert_eq!(link.rule_formula.get_description_str().trim(), display);
+    }
 }
 
 // parse a macro assignment which is more or less same as parsing a rule expression

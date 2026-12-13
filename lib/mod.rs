@@ -54,6 +54,9 @@ pub mod writer;
 /// Rule flag that checks whether declared output files are present after execution.
 pub const OUTPUT_PRESENCE_FLAG: char = 'p';
 
+/// Rule flag for commands deferred until the regular build succeeds.
+pub const INSTALL_FLAG: char = 'i';
+
 #[test]
 fn test_parse() {
     use crate::buffers::PathBuffers;

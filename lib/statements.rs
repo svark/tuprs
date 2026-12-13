@@ -251,6 +251,8 @@ pub(crate) enum DollarExprs {
     FindString(Vec<PathExpr>, Vec<PathExpr>),
     /// $(wildcard EXPR)
     WildCard(Vec<PathExpr>),
+    /// $(tree DIR) in a rule's input or output position
+    Tree(Vec<PathExpr>),
     /// $(strip EXPR)
     Strip(Vec<PathExpr>),
     /// $(stripprefix EXPR)

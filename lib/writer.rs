@@ -35,10 +35,11 @@ impl Target {
 
 impl RuleFormula {
     fn write_fmt<W: Write>(&self, f: &mut W) -> core::fmt::Result {
-        if self.description.is_some() {
-            write!(f, "^{} ", self.get_flags())?;
-            write_pathexprs(f, self.get_formula())?;
-            write!(f, "^")?;
+        if let Some(description) = self.get_description() {
+            let flags = description.flags.replace(crate::INSTALL_FLAG, "");
+            if !flags.is_empty() || !description.display_str.is_empty() {
+                write!(f, "^{flags} {}^", self.get_description_str().trim_start())?;
+            }
         }
         write_pathexprs(f, &self.formula)?;
         Ok(())
@@ -47,6 +48,9 @@ impl RuleFormula {
 
 impl Link {
     fn write_fmt<W: Write>(&self, f: &mut W) -> core::fmt::Result {
+        if self.rule_formula.get_flags().contains(crate::INSTALL_FLAG) {
+            write!(f, "install ")?;
+        }
         write!(f, ":")?;
         self.source.write_fmt(f)?;
         write!(f, " |>")?;
@@ -171,6 +175,11 @@ pub(crate) fn write_pathexpr<W: Write>(writer: &mut W, pathexpr: &PathExpr) -> c
             DollarExprs::GroupName(groupname) => {
                 write!(writer, "$(groupname ")?;
                 write_pathexprs(writer, groupname)?;
+                write!(writer, ")")?;
+            }
+            DollarExprs::Tree(dir) => {
+                write!(writer, "$(tree ")?;
+                write_pathexprs(writer, dir)?;
                 write!(writer, ")")?;
             }
             DollarExprs::WildCard(a) => {
