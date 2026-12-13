@@ -246,6 +246,7 @@ pub(crate) struct ParseState {
     // outputs collected in current tupfile
     pub(crate) output_holder: OutputHolder,
     pending_rules: Arc<Vec<LocatedStatement>>,
+    install_tasks: Vec<InstallTask>,
     resolved_rules: Arc<ResolvedRules>,
     // cached list of assignment statements
     pub(crate) assignment_cache: Arc<HashMap<TupPathDescriptor, Vec<TupLocatedStatement>>>,
@@ -370,6 +371,8 @@ impl ParseState {
         Ok(ParsedTupfile {
             rules,
             outputs: self.output_holder,
+            installs: Vec::new(),
+            install_tasks: self.install_tasks,
             tup_files_read: self.tup_files_read,
             shell_files_written: self.shell_files_written,
         })
@@ -2887,6 +2890,48 @@ impl LocatedStatement {
             Statement::EvalBlock(body) => {
                 return self.subst_eval_block(parse_state, path_searcher, body);
             }
+            Statement::Install { name, predecessors, lines } => {
+                let location = parse_state.get_current_tup_loc().clone();
+                if parse_state.install_tasks.iter().any(|t| t.name == *name) {
+                    return Err(Error::UserError(format!("Duplicate defineinstall {name}"), location));
+                }
+                let mut commands = Vec::new();
+                for (line, parts) in lines {
+                    let expanded = expand_install(parts, parse_state, path_searcher, 0)?.cat();
+                    for mut text in expanded.lines().map(str::trim_start) {
+                        if text.is_empty() || text.starts_with('#') {
+                            continue;
+                        }
+                        let mut quiet = false;
+                        let mut ignore_error = false;
+                        loop {
+                            match text.as_bytes().first() {
+                                Some(b'@') => quiet = true,
+                                Some(b'-') => ignore_error = true,
+                                Some(b'+') => return Err(Error::UserError(
+                                    format!("Unsupported '+' modifier in {name} at line {line}"),
+                                    location,
+                                )),
+                                _ => break,
+                            }
+                            text = text[1..].trim_start();
+                        }
+                        if !text.is_empty() {
+                            commands.push(InstallCommand {
+                                line: *line, text: text.to_owned(), quiet, ignore_error,
+                            });
+                        }
+                    }
+                }
+                parse_state.install_tasks.push(InstallTask {
+                    name: name.clone(),
+                    predecessors: predecessors.clone(),
+                    source: location.get_tupfile_desc().get_path_ref().to_string(),
+                    line: location.get_line(),
+                    env: parse_state.get_envs().into_iter().collect(),
+                    commands,
+                });
+            }
             Statement::Task(t) => {
                 Self::subst_task(parse_state, path_searcher, loc, t);
             }
@@ -3299,18 +3344,106 @@ pub struct TupParser<Q: PathSearcher + Sized + Send + 'static> {
     statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, Arc<StatementsInFile>>>>, //< cache of parsed statements for each included file
 }
 
+// Normal $(call ...) produces Tup statements including temporary assignments.
+// Bind its arguments directly here so only the recipe reaches the shell.
+fn expand_install(
+    parts: &[PathExpr],
+    state: &mut ParseState,
+    searcher: &impl PathSearcher,
+    depth: usize,
+) -> Result<Vec<PathExpr>, Error> {
+    if depth > 64 {
+        return Err(Error::UserError(
+            "Recursive install macro".into(),
+            state.get_current_tup_loc().clone(),
+        ));
+    }
+    let mut expanded = Vec::new();
+    for part in parts {
+        let mut values = CallArgsMap::new();
+        let name = match part {
+            DExpr(DollarExprs::Call(name, args)) => {
+                for (index, arg) in args.iter().enumerate() {
+                    values.insert((index + 1).to_string(), arg.subst_pe(state, searcher).cat());
+                }
+                name.subst_pe(state, searcher).cat().trim().to_owned()
+            }
+            DExpr(DollarExprs::DollarExpr(name)) if state.func_map.contains_key(name.as_str()) => {
+                name.as_str().to_owned()
+            }
+            _ => {
+                expanded.extend(part.subst(state, searcher));
+                continue;
+            }
+        };
+        if let Some(body) = state.func_map.get(&name) {
+            let body = body.subst_callargs(&mut values);
+            expanded.extend(expand_install(&body, state, searcher, depth + 1)?);
+        }
+    }
+    Ok(expanded)
+}
+
+/// One expanded logical shell invocation in an install task.
+#[derive(Clone, Debug)]
+pub struct InstallCommand {
+    /// Recipe after removing leading modifiers.
+    pub text: String,
+    /// Physical starting line of the invoking recipe.
+    pub line: u32,
+    /// Suppress normal command echo.
+    pub quiet: bool,
+    /// Continue after a nonzero shell exit.
+    pub ignore_error: bool,
+}
+
+/// A named installation step scoped to the parsing Tupfile.
+#[derive(Clone)]
+pub struct InstallTask {
+    /// Unique name within this Tupfile.
+    pub name: String,
+    /// Definition file, possibly an include.
+    pub source: String,
+    /// Header line in the definition file.
+    pub line: u32,
+    /// Install tasks that must complete first.
+    pub predecessors: Vec<String>,
+    /// Independent shell invocations in source order.
+    pub commands: Vec<InstallCommand>,
+    /// Exported environment at the definition.
+    pub env: std::collections::BTreeMap<String, String>,
+}
+
+impl std::fmt::Debug for InstallTask {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("InstallTask")
+            .field("name", &self.name)
+            .field("source", &self.source)
+            .field("line", &self.line)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Completed parsing result, including dependencies moved from the parsing state.
 #[derive(Debug)]
 pub struct ParsedTupfile {
+    /// Deferred install tasks, separate from declared build rules.
+    pub install_tasks: Vec<InstallTask>,
     /// Rules and tasks emitted by the Tupfile.
     pub rules: ResolvedRules,
     /// Generated files, bins, and groups.
     pub outputs: OutputHolder,
+    installs: Vec<LocatedStatement>,
     tup_files_read: Vec<PathDescriptor>,
     shell_files_written: Vec<PathDescriptor>,
 }
 
 impl ParsedTupfile {
+    /// Whether this Tupfile still needs the workspace output index.
+    pub fn has_pending_installs(&self) -> bool {
+        !self.installs.is_empty()
+    }
+
     /// Files read while parsing, including includes even when no rules are emitted.
     pub fn get_tupfiles_read(&self) -> &[PathDescriptor] {
         &self.tup_files_read
@@ -3858,6 +3991,22 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
         &self,
         statements_to_resolve: StatementsToResolve,
     ) -> Result<ParsedTupfile, Error> {
+        self.process_statements(statements_to_resolve, false)
+    }
+
+    /// Leave install patterns unexpanded until sibling Tupfiles have declared their outputs.
+    pub fn process_build_statements(
+        &self,
+        statements: StatementsToResolve,
+    ) -> Result<ParsedTupfile, Error> {
+        self.process_statements(statements, true)
+    }
+
+    fn process_statements(
+        &self,
+        statements_to_resolve: StatementsToResolve,
+        defer_install: bool,
+    ) -> Result<ParsedTupfile, Error> {
         let mut parse_state = statements_to_resolve.parse_state;
         let stmts = statements_to_resolve.statements;
         let stmts = parse_state.to_statements_in_file(stmts);
@@ -3878,7 +4027,58 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
             stmts_in_file.len(),
             parse_state.get_tupfiles_read().len(),
         );
-        parse_state.finish(self.get_searcher().deref())
+        let mut installs = Vec::new();
+        if defer_install {
+            let pending = Arc::make_mut(&mut parse_state.pending_rules);
+            installs.extend(pending.extract_if(.., |stmt| {
+                matches!(&stmt.statement, Statement::Rule(link, _, _)
+                    if link.rule_formula.get_flags().contains(crate::INSTALL_FLAG))
+            }));
+        }
+        let mut parsed = parse_state.finish(self.get_searcher().deref())?;
+        parsed.installs = installs;
+        Ok(parsed)
+    }
+
+    /// Resolve deferred copies against this parse generation, before graph insertion.
+    pub fn resolve_installs(
+        &self,
+        files: &mut [ParsedTupfile],
+        outputs: &mut OutputHolder,
+    ) -> Result<(), Error> {
+        let searcher = self.get_searcher();
+        // An install can itself supply a subsequent copy (for example a versioned
+        // DLL and its alias). Retry empty matches while new outputs are appearing.
+        loop {
+            let before = outputs.get_output_files().len();
+            for parsed in files.iter_mut() {
+                for statement in std::mem::take(&mut parsed.installs) {
+                    let (mut rules, _) = statement.resolve_paths(
+                        parsed.rules.get_tupid(),
+                        searcher.deref(),
+                        outputs,
+                        self.path_buffers.as_ref(),
+                        &parsed.tup_files_read,
+                    )?;
+                    if rules.resolved_links.is_empty() {
+                        parsed.installs.push(statement);
+                    }
+                    for rule in &mut rules.resolved_links {
+                        rule.set_tupfiles_read(&parsed.tup_files_read);
+                    }
+                    parsed.rules.extend(rules);
+                }
+            }
+            if outputs.get_output_files().len() == before {
+                break;
+            }
+        }
+        for parsed in files {
+            parsed.installs.clear();
+            parsed.rules.globs_read.sort();
+            parsed.rules.globs_read.dedup();
+        }
+        Ok(())
     }
 
     /// Re-resolve for resolved groups that were left unresolved in the first round of parsing

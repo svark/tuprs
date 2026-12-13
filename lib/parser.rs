@@ -63,7 +63,7 @@ fn span(i: Span, offset: usize) -> InputRange {
     InputRange::new(i, offset)
 }
 
-const END_KEYWORDS: [&str; 4] = ["else", "endif", "endef", "endtask"];
+const END_KEYWORDS: [&str; 5] = ["else", "endif", "endef", "endtask", "endinstall"];
 fn from_utf8(s: Span) -> Result<String, std::str::Utf8Error> {
     std::str::from_utf8(s.as_bytes()).map(|x| x.to_owned())
 }
@@ -1161,6 +1161,62 @@ fn parse_ignored_comment(i: Span) -> IResult<Span, ()> {
     Ok((s, ()))
 }
 
+fn valid_install_name(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+}
+
+fn parse_install(i: Span) -> IResult<Span, LocatedStatement> {
+    let (s, _) = terminated(tag("defineinstall"), space1).parse(i)?;
+    let (mut s, (header, _)) = cut((not_line_ending, alt((line_ending, eof)))).parse(s)?;
+    let header = from_utf8(header).unwrap_or_default();
+    let header = header.split('#').next().unwrap().trim();
+    let (name, deps) = header.split_once(':').unwrap_or((header, ""));
+    let name = name.trim_end();
+    let predecessors: Vec<_> = deps.split_ascii_whitespace().map(str::to_owned).collect();
+    if !valid_install_name(name) || predecessors.iter().any(|dep| {
+        let id = match dep.split_once("::") {
+            Some((dir, id)) if !dir.is_empty() && !dir.contains(':') => id,
+            _ => dep,
+        };
+        !valid_install_name(id)
+    }) {
+        return Err(Err::Failure(error_position!(i, ErrorKind::Verify)));
+    }
+    let mut lines = Vec::new();
+    loop {
+        if s.is_empty() {
+            return Err(Err::Failure(error_position!(s, ErrorKind::Eof)));
+        }
+        let line = s.location_line();
+        let (start, _) = space0(s)?;
+        let (next, (raw, _)) = (not_line_ending, alt((line_ending, eof))).parse(start)?;
+        let raw = from_utf8(raw).unwrap_or_default();
+        let text = raw.trim();
+        if text.split('#').next().unwrap().trim_end() == "endinstall" {
+            s = next;
+            break;
+        }
+        if text.is_empty() || text.starts_with('#') {
+            s = next;
+            continue;
+        }
+        if text.split_ascii_whitespace().next() == Some("defineinstall") {
+            return Err(Err::Failure(error_position!(start, ErrorKind::Verify)));
+        }
+        // Only Tup substitutions and backslash continuations are special inside shell text.
+        let (next, (parts, _)) = cut(many_till(
+            |p| parse_pathexpr_no_ws(p, "\r\n", "$@\\"),
+            alt((line_ending, eof)),
+        ))
+        .parse(start)?;
+        lines.push((line, parts));
+        s = next;
+    }
+    let statement = Statement::Install { name: name.to_owned(), predecessors, lines };
+    Ok((s, (statement, span(i, i.offset(&s))).into()))
+}
+
 /// Parse targets by name or by output
 fn parse_task_target(i: Span) -> IResult<Span, TaskTarget> {
     type Error<'a> = nom::error::Error<Span<'a>>;
@@ -1752,6 +1808,7 @@ pub(crate) fn parse_statement(i: Span) -> IResult<Span, LocatedStatement> {
         complete(parse_import),
         complete(parse_pathexpr_define),
         complete(parse_task_statement),
+        complete(parse_install),
         complete(parse_cached_config_statement),
         complete(parse_eval_block),
     ))

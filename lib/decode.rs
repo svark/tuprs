@@ -1994,6 +1994,18 @@ impl LocatedStatement {
                 tupfiles_read: tupfiles_read.as_slice(),
             };
             let for_each = s.for_each;
+            // Never substitute %f with an unresolved path in an install command.
+            // Foreach already skips unmatched patterns and retains their glob watches.
+            if !for_each && rule_formula.get_flags().contains(crate::INSTALL_FLAG) {
+                if let Some(InputResolvedType::UnResolvedFile(path)) = inpdec
+                    .iter()
+                    .find(|input| matches!(input, InputResolvedType::UnResolvedFile(_)))
+                {
+                    return Err(Error::PathSearchError(format!(
+                        "missing install input {path} at {rule_ref}"
+                    )));
+                }
+            }
             inpdec.retain_mut(|x| {
                 if let Some(mp) = x.get_resolved_path_desc() {
                     if !unique_deglobbed.insert(mp.clone()) {

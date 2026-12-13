@@ -882,6 +882,11 @@ pub(crate) enum Statement {
     /// body is a list of statements
     Define(Ident, Vec<PathExpr>),
     Task(TaskDetail),
+    Install {
+        name: String,
+        predecessors: Vec<String>,
+        lines: Vec<(u32, Vec<PathExpr>)>,
+    },
     CachedConfig,
     EvalBlock(Vec<PathExpr>),
 }

@@ -441,6 +441,19 @@ pub(crate) fn write_statement<W: Write>(
             }
             write!(writer, "endef\n")
         }
+        Statement::Install { name, predecessors, lines } => {
+            write!(writer, "defineinstall {name}")?;
+            if !predecessors.is_empty() {
+                write!(writer, " : {}", predecessors.join(" "))?;
+            }
+            writeln!(writer)?;
+            for (_, line) in lines {
+                write!(writer, "    ")?;
+                write_pathexprs(writer, line)?;
+                writeln!(writer)?;
+            }
+            writeln!(writer, "endinstall")
+        }
         Statement::Task(t) => {
             write!(writer, "definetask")?;
             write!(writer, " {} ", t.get_target().as_str())?;
