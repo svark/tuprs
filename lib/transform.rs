@@ -28,7 +28,7 @@ use crate::decode::{
 use crate::errors::Error::{IoError, RootNotFound};
 use crate::errors::WrapErr;
 use crate::errors::{Error as Err, Error};
-use crate::parser::{parse_statements_until_eof, parse_tupfile, Span};
+use crate::parser::{parse_condition, parse_statements_until_eof, parse_tupfile, Span};
 use crate::ruleio::InputsAsPaths;
 use crate::scriptloader::parse_script;
 use crate::statements::DollarExprs;
@@ -205,6 +205,26 @@ impl Default for ParseContext {
     }
 }
 
+/// How task bodies are retained when parsing a Tupfile.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum TaskRecipeMode {
+    /// Expand active commands using the current filesystem.
+    #[default]
+    Expanded,
+    /// Preserve the original body without evaluating recipe expressions.
+    Raw,
+    /// Keep source and deferred input expressions alongside the preview.
+    Report,
+}
+
+#[derive(Debug, Clone)]
+struct PendingTaskRecipe {
+    name: String,
+    task: TaskInstance,
+    trail: NonEmpty<TupLoc>,
+    body: Vec<PathExpr>,
+}
+
 /// ParseState holds maps tracking the current state of variable replacements as we read a tupfile
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ParseState {
@@ -245,6 +265,11 @@ pub(crate) struct ParseState {
     pub(crate) cur_tupfile_loc_stack: NonEmpty<TupLoc>,
     // outputs collected in current tupfile
     pub(crate) output_holder: OutputHolder,
+    task_mode: Option<TaskRecipeMode>,
+    requested_tasks: Arc<[String]>,
+    pending_task_recipes: Vec<PendingTaskRecipe>,
+    task_definitions: Vec<(String, TaskInstance)>,
+    defer_recipe_wildcards: bool,
     pending_rules: Arc<Vec<LocatedStatement>>,
     install_tasks: Vec<InstallTask>,
     resolved_rules: Arc<ResolvedRules>,
@@ -361,6 +386,21 @@ impl ParseState {
 
     fn finish(mut self, path_searcher: &impl PathSearcher) -> Result<ParsedTupfile, Error> {
         self.resolve_pending_rules(path_searcher)?;
+        for PendingTaskRecipe {
+            name,
+            mut task,
+            trail,
+            body,
+        } in std::mem::take(&mut self.pending_task_recipes)
+        {
+            let mut state = self.clone();
+            let previous_file = state.get_cur_file_desc().clone();
+            state.cur_tupfile_loc_stack = trail;
+            state.set_cwd(&previous_file)?;
+            state.defer_recipe_wildcards = self.task_mode == Some(TaskRecipeMode::Report);
+            expand_task_body(&mut task, &body, &mut state, path_searcher)?;
+            self.task_definitions.push((name, task));
+        }
         let mut rules = Arc::unwrap_or_clone(self.resolved_rules);
         rules.globs_read.extend(self.grep_globs_read);
         rules.globs_read.sort();
@@ -373,6 +413,7 @@ impl ParseState {
             outputs: self.output_holder,
             installs: Vec::new(),
             install_tasks: self.install_tasks,
+            task_definitions: self.task_definitions,
             tup_files_read: self.tup_files_read,
             shell_files_written: self.shell_files_written,
         })
@@ -557,7 +598,12 @@ impl ParseState {
                 }
                 Arc::make_mut(&mut self.func_map).remove(v).map(|val| {
                     let evaluated_val = val.subst_pe(self, path_searcher);
-                    self.assign_eager(v, evaluated_val.clone(), path_searcher);
+                    if self.task_mode.is_some() {
+                        // A recursive assignment can observe later changes to its inputs.
+                        Arc::make_mut(&mut self.func_map).insert(v.to_owned(), val);
+                    } else {
+                        self.assign_eager(v, evaluated_val.clone(), path_searcher);
+                    }
                     evaluated_val
                 })
             })
@@ -1952,14 +1998,16 @@ impl DollarExprs {
                 let res = vs
                     .split(PathExpr::is_ws)
                     .filter_map(|v| {
-                        let s = cat_literals(v);
-                        if !s.is_empty() {
-                            let p = Path::new(s.as_str());
-                            p.file_name()
-                                .map(|p| p.to_string_lossy().to_string().into())
+                        // TUP_DOT renders as ".", but still carries its directory descriptor.
+                        let text;
+                        let path = if let [PathExpr::DeGlob(path)] = v {
+                            path.get_path_ref()
                         } else {
-                            None
-                        }
+                            text = cat_literals(v);
+                            Path::new(&text)
+                        };
+                        path.file_name()
+                            .map(|p| p.to_string_lossy().to_string().into())
                     })
                     .collect();
                 debug!("result of notdir:{:?}", res);
@@ -2134,15 +2182,8 @@ impl DollarExprs {
                         call_args_map.insert(arg_name, format!("$(__arg{}__)", i + 1))
                     }
 
-                    let lines = body;
-                    debug!("call lines: {:?}", lines);
-                    let substed_lines: Vec<_> = prefixed_args
-                        .iter()
-                        .chain(lines.into_iter())
-                        .map(|l| l.subst_ca(&mut call_args_map))
-                        .collect();
-
-                    substed_lines
+                    prefixed_args.extend(body.subst_callargs(&mut call_args_map));
+                    prefixed_args
                 } else {
                     log::warn!("function {} not found", func_name);
                     vec![]
@@ -2564,18 +2605,66 @@ impl SubstPEs for &[PathExpr] {
         newpe
     }
 }
+use std::borrow::Cow;
+fn subst_literal_call_captures(
+    text: Cow<'_, str>,
+    args: &mut CallArgsMap,
+    result: &mut Vec<PathExpr>,
+) {
+    if !text.contains('$') {
+        result.push(PathExpr::Literal(text.into_owned()));
+        return;
+    }
+
+    // Match $$ first so an escaped reference stays literal.
+    static CAPTURE: OnceLock<regex::Regex> = OnceLock::new();
+    let re = CAPTURE.get_or_init(|| regex::Regex::new(r"\$\$|\$([0-9])|\$\(([0-9]+)\)").unwrap());
+    let mut offset = 0;
+    for capture in re.captures_iter(&text) {
+        let Some(name) = capture.get(1).or_else(|| capture.get(2)) else {
+            continue;
+        };
+        let name = name.as_str();
+        if args.get(name).is_none() {
+            continue;
+        }
+        let matched = capture.get(0).unwrap();
+        if offset < matched.start() {
+            result.push(PathExpr::Literal(text[offset..matched.start()].to_owned()));
+        }
+        result.push(DollarExprs::DollarExpr(name.to_owned()).subst_callargs(args));
+        offset = matched.end();
+    }
+    if offset == 0 {
+        result.push(PathExpr::Literal(text.into_owned()));
+    } else if offset < text.len() {
+        result.push(PathExpr::Literal(text[offset..].to_owned()));
+    }
+}
 
 impl CallArgs for Vec<PathExpr> {
     /// call subst on each path expr and flatten/cleanup the output.
     type Output = Vec<PathExpr>;
     fn subst_callargs(&self, m: &mut CallArgsMap) -> Self {
-        let mut newpe: Vec<_> = self
-            .iter()
-            .map(|x| x.subst_ca(m))
-            .filter(|x| !x.is_empty())
-            .collect();
-        newpe.cleanup();
-        newpe
+        let mut result = Vec::with_capacity(self.len());
+        let mut parts = self.iter().peekable();
+        while let Some(part) = parts.next() {
+            match part {
+                PathExpr::Literal(text) if !m.call_args.is_empty() => {
+                    // The parser can split a short reference across literal fragments.
+                    let mut text = Cow::Borrowed(text.as_str());
+                    while let Some(PathExpr::Literal(adjacent)) = parts.peek() {
+                        text.to_mut().push_str(adjacent);
+                        parts.next();
+                    }
+                    subst_literal_call_captures(text, m, &mut result);
+                }
+                _ => result.push(part.subst_ca(m)),
+            }
+        }
+        result.retain(|part| !part.is_empty());
+        result.cleanup();
+        result
     }
 }
 
@@ -2897,7 +2986,7 @@ impl LocatedStatement {
                 }
                 let mut commands = Vec::new();
                 for (line, parts) in lines {
-                    let expanded = expand_install(parts, parse_state, path_searcher, 0)?.cat();
+                    let expanded = expand_recipe_line(parts, parse_state, path_searcher, 0)?.cat();
                     for mut text in expanded.lines().map(str::trim_start) {
                         if text.is_empty() || text.starts_with('#') {
                             continue;
@@ -2933,7 +3022,7 @@ impl LocatedStatement {
                 });
             }
             Statement::Task(t) => {
-                Self::subst_task(parse_state, path_searcher, loc, t);
+                Self::subst_task(parse_state, path_searcher, loc, t)?;
             }
             Statement::CachedConfig => {
                 let p = parse_state.get_cur_file();
@@ -3027,33 +3116,59 @@ impl LocatedStatement {
         path_searcher: &impl PathSearcher,
         _loc: &Loc,
         t: &TaskDetail,
-    ) {
-        let name = t.get_target();
+    ) -> Result<(), Error> {
+        let name = t.get_target().as_str();
         let deps = t.get_deps();
-        let recipe = t.get_body();
         let search_dirs = t.get_search_dirs();
-        debug!("adding task:{} with deps:{:?}", name.as_str(), &deps);
+        debug!("adding task:{} with deps:{:?}", name, &deps);
         let rule_ref = parse_state.get_include_trail();
         let rule_ref = parse_state.get_path_buffers().add_rule_pos(&rule_ref);
         let tup_dir = parse_state.get_tup_dir_desc();
-        let deps = deps.subst_pe(parse_state, path_searcher);
-        // each line of the recipe has the same parse state as the task
-        let recipe: Vec<_> = recipe
-            .iter()
-            .map(|x| x.subst_pe(&mut parse_state.clone(), path_searcher))
-            .collect();
-        let env_desc = parse_state.cur_env_desc.clone();
-
-        let ti = TaskInstance::new(
+        let raw = parse_state.task_mode == Some(TaskRecipeMode::Raw);
+        let deps = if raw {
+            Vec::new()
+        } else {
+            deps.subst_pe(parse_state, path_searcher)
+        };
+        let mut task = TaskInstance::new(
             &tup_dir,
-            &name.as_str(),
-            deps.clone(),
-            recipe.clone(),
+            &name,
+            deps,
+            Vec::new(),
             rule_ref,
             search_dirs.clone(),
-            env_desc,
+            parse_state.cur_env_desc.clone(),
         );
-        parse_state.path_buffers.add_task_path(ti);
+        if let Some(mode) = parse_state.task_mode {
+            if parse_state.requested_tasks.contains(&name) {
+                if raw {
+                    task.raw_recipe = t.raw_recipe.clone();
+                    parse_state.task_definitions.push((name, task.clone()));
+                } else {
+                    if mode == TaskRecipeMode::Report {
+                        task.raw_recipe = t.raw_recipe.clone();
+                    }
+                    let mut state = parse_state.clone();
+                    let body = transform_recipe_lines(
+                        &t.get_body().join(&PathExpr::NL),
+                        &mut state,
+                        path_searcher,
+                        |line, _| Ok(line.to_vec()),
+                    )?;
+                    parse_state.pending_task_recipes.push(PendingTaskRecipe {
+                        name,
+                        task: task.clone(),
+                        trail: parse_state.cur_tupfile_loc_stack.clone(),
+                        body,
+                    });
+                }
+            }
+        } else {
+            let body = t.get_body().join(&PathExpr::NL);
+            expand_task_body(&mut task, &body, &mut parse_state.clone(), path_searcher)?;
+        }
+        parse_state.path_buffers.add_task_path(task);
+        Ok(())
     }
 
     fn subst_eval_block(
@@ -3344,9 +3459,33 @@ pub struct TupParser<Q: PathSearcher + Sized + Send + 'static> {
     statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, Arc<StatementsInFile>>>>, //< cache of parsed statements for each included file
 }
 
+fn expand_task_body(
+    task: &mut TaskInstance,
+    body: &[PathExpr],
+    state: &mut ParseState,
+    searcher: &impl PathSearcher,
+) -> Result<(), Error> {
+    let expanded = expand_recipe(body, state, searcher, 0)?;
+    for line in expanded.split(|part| matches!(part, PathExpr::NL)) {
+        if line.iter().all(PathExpr::is_ws) {
+            continue;
+        }
+        if state.defer_recipe_wildcards {
+            task.input_recipe.push(line.cat().trim_start().to_owned());
+            let preview = line.subst_pe(state, searcher);
+            if !preview.iter().all(PathExpr::is_ws) {
+                task.recipe.push(preview);
+            }
+        } else {
+            task.recipe.push(line.to_vec());
+        }
+    }
+    Ok(())
+}
+
 // Normal $(call ...) produces Tup statements including temporary assignments.
 // Bind its arguments directly here so only the recipe reaches the shell.
-fn expand_install(
+fn expand_recipe(
     parts: &[PathExpr],
     state: &mut ParseState,
     searcher: &impl PathSearcher,
@@ -3354,17 +3493,108 @@ fn expand_install(
 ) -> Result<Vec<PathExpr>, Error> {
     if depth > 64 {
         return Err(Error::UserError(
-            "Recursive install macro".into(),
+            "Recursive recipe macro".into(),
             state.get_current_tup_loc().clone(),
         ));
     }
+    transform_recipe_lines(parts, state, searcher, |line, state| {
+        expand_recipe_line(line, state, searcher, depth)
+    })
+}
+
+fn transform_recipe_lines(
+    parts: &[PathExpr],
+    state: &mut ParseState,
+    searcher: &impl PathSearcher,
+    mut transform_line: impl FnMut(&[PathExpr], &mut ParseState) -> Result<Vec<PathExpr>, Error>,
+) -> Result<Vec<PathExpr>, Error> {
+    let mut expanded = Vec::new();
+    let mut active = true;
+    let mut branches = Vec::new();
+    for line in parts.split(|part| matches!(part, PathExpr::NL)) {
+        // Test directives before expanding commands, including those inside a define.
+        let first = line.iter().find(|part| !part.is_ws());
+        if matches!(first, Some(PathExpr::Literal(s)) if s.starts_with("if")
+            || s == "else" || s == "endif")
+        {
+            let text = line.cat();
+            let directive = text.trim();
+            if directive.split('#').next().unwrap().trim_end() == "endif" {
+                if let Some((parent, _)) = branches.pop() {
+                    active = parent;
+                    continue;
+                }
+            }
+            let alternative = directive.strip_prefix("else").filter(|s| {
+                !branches.is_empty() && (s.is_empty() || s.starts_with(char::is_whitespace))
+            });
+            let test = alternative.unwrap_or(directive).trim_start();
+            let condition = parse_condition(Span::new(test.as_bytes()))
+                .ok()
+                .filter(|(rest, _)| {
+                    rest.fragment()
+                        .trim_ascii_start()
+                        .first()
+                        .is_none_or(|c| *c == b'#')
+                })
+                .map(|(_, c)| c);
+            if condition.is_some() || test.is_empty() || test.starts_with('#') {
+                let (parent, taken) = if alternative.is_some() {
+                    branches.pop().unwrap()
+                } else {
+                    (active, false)
+                };
+                active = parent
+                    && !taken
+                    && condition.is_none_or(|cond| cond.subst_pe(state, searcher).verify(state));
+                branches.push((parent, taken || active));
+                continue;
+            }
+        }
+        if active && !line.is_empty() {
+            if !expanded.is_empty() {
+                expanded.push(PathExpr::NL);
+            }
+            expanded.extend(transform_line(line, state)?);
+        }
+    }
+    if !branches.is_empty() {
+        return Err(Error::UserError(
+            "Missing endif in recipe".into(),
+            state.get_current_tup_loc().clone(),
+        ));
+    }
+    Ok(expanded)
+}
+
+fn expand_recipe_line(
+    parts: &[PathExpr],
+    state: &mut ParseState,
+    searcher: &impl PathSearcher,
+    depth: usize,
+) -> Result<Vec<PathExpr>, Error> {
     let mut expanded = Vec::new();
     for part in parts {
         let mut values = CallArgsMap::new();
         let name = match part {
+            // Preserve the pattern even when the preview finds no files on disk.
+            DExpr(DollarExprs::WildCard(pattern)) if state.defer_recipe_wildcards => {
+                let pattern = pattern.subst_pe(state, searcher);
+                expanded.push(DExpr(DollarExprs::WildCard(pattern)));
+                continue;
+            }
+            PathExpr::Quoted(inner) => {
+                expanded.push(PathExpr::Quoted(expand_recipe_line(
+                    inner, state, searcher, depth,
+                )?));
+                continue;
+            }
             DExpr(DollarExprs::Call(name, args)) => {
                 for (index, arg) in args.iter().enumerate() {
-                    values.insert((index + 1).to_string(), arg.subst_pe(state, searcher).cat());
+                    values.insert(
+                        (index + 1).to_string(),
+                        expand_recipe_line(arg, state, searcher, depth)?.cat(),
+                    );
                 }
                 name.subst_pe(state, searcher).cat().trim().to_owned()
             }
@@ -3378,10 +3608,62 @@ fn expand_install(
         };
         if let Some(body) = state.func_map.get(&name) {
             let body = body.subst_callargs(&mut values);
-            expanded.extend(expand_install(&body, state, searcher, depth + 1)?);
+            expanded.extend(expand_recipe(&body, state, searcher, depth + 1)?);
         }
     }
     Ok(expanded)
+}
+
+#[cfg(test)]
+mod call_capture_tests {
+    use super::*;
+    use crate::decode::DirSearcher;
+
+    #[test]
+    fn call_capture_promotion_substitutes_only_bound_references() {
+        let mut args = CallArgsMap::new();
+        args.insert("1".into(), "arg$2/$(2)".into());
+        args.insert("2".into(), "second".into());
+        args.insert("10".into(), "tenth".into());
+        let body = vec![
+            PathExpr::Literal("pre-$".into()),
+            PathExpr::Literal("1/$(10)/$$1/$$(2)/$HOME/$9/$(9)/$10/".into()),
+            DExpr(DollarExprs::DollarExpr("2".into())),
+        ];
+
+        assert_eq!(
+            body.subst_callargs(&mut args).cat(),
+            "pre-arg$2/$(2)/tenth/$$1/$$(2)/$HOME/$9/$(9)/arg$2/$(2)0/second"
+        );
+    }
+
+    #[test]
+    fn call_capture_promotion_is_shared_by_statement_and_recipe_calls() {
+        let searcher = DirSearcher::new();
+        let mut state = ParseState::default();
+        Arc::make_mut(&mut state.func_map).insert(
+            "show".into(),
+            vec![PathExpr::Literal("echo $1 $(2) $$1 $$(2) $9 $(9)".into())],
+        );
+        let call = DollarExprs::Call(
+            vec![PathExpr::Literal("show".into())],
+            vec![
+                vec![PathExpr::Literal("$2/$(2)".into())],
+                vec![PathExpr::Literal("second".into())],
+            ],
+        );
+
+        assert_eq!(
+            call.subst(&mut state, &searcher).cat(),
+            "__arg1__=$2/$(2)\n__arg2__=second\necho $(__arg1__) $(__arg2__) $$1 $$(2) $9 $(9)"
+        );
+        assert_eq!(
+            expand_recipe_line(&[DExpr(call)], &mut state, &searcher, 0)
+                .unwrap()
+                .cat(),
+            "echo $2/$(2) second $$1 $$(2) $9 $(9)"
+        );
+    }
 }
 
 /// One expanded logical shell invocation in an install task.
@@ -3429,6 +3711,7 @@ impl std::fmt::Debug for InstallTask {
 pub struct ParsedTupfile {
     /// Deferred install tasks, separate from declared build rules.
     pub install_tasks: Vec<InstallTask>,
+    task_definitions: Vec<(String, TaskInstance)>,
     /// Rules and tasks emitted by the Tupfile.
     pub rules: ResolvedRules,
     /// Generated files, bins, and groups.
@@ -3439,6 +3722,13 @@ pub struct ParsedTupfile {
 }
 
 impl ParsedTupfile {
+    /// Active definitions for a task across the parsed Tupfile and its includes, in parse order.
+    pub fn task_definitions<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a TaskInstance> {
+        self.task_definitions
+            .iter()
+            .filter_map(move |(task_name, task)| (task_name == name).then_some(task))
+    }
+
     /// Whether this Tupfile still needs the workspace output index.
     pub fn has_pending_installs(&self) -> bool {
         !self.installs.is_empty()
@@ -3971,12 +4261,32 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
         &mut self,
         tup_file_path: P,
     ) -> Result<ParsedTupfile, Error> {
-        // add tupfile path and tup environment to the buffer
+        self.parse_inner(tup_file_path.as_ref(), None)
+    }
 
-        let mut parse_state = self.prepare_to_parse(tup_file_path.as_ref(), None)?;
+    /// Resolve the file and retain each active task definition for printing.
+    pub fn parse_with_task_mode<P: AsRef<Path>>(
+        &mut self,
+        tup_file_path: P,
+        mode: TaskRecipeMode,
+        names: &[String],
+    ) -> Result<ParsedTupfile, Error> {
+        self.parse_inner(tup_file_path.as_ref(), Some((mode, names)))
+    }
+
+    fn parse_inner(
+        &mut self,
+        tup_file_path: &Path,
+        print: Option<(TaskRecipeMode, &[String])>,
+    ) -> Result<ParsedTupfile, Error> {
+        let mut parse_state = self.prepare_to_parse(tup_file_path, None)?;
+        if let Some((mode, names)) = print {
+            parse_state.task_mode = Some(mode);
+            parse_state.requested_tasks = Arc::from(names);
+        }
         //load_conf_vars_relative_to(root, parse_state.get_tup_dir_desc())?
         // now we ready to parse the tupfile or tupfile.lua
-        if let Some("lua") = tup_file_path.as_ref().extension().and_then(OsStr::to_str) {
+        if let Some("lua") = tup_file_path.extension().and_then(OsStr::to_str) {
             let searcher = self.get_path_searcher();
             parse_script(&mut parse_state, searcher.deref(), true)?;
             parse_state.finish(searcher.deref())

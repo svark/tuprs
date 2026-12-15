@@ -678,7 +678,6 @@ fn parse_pathexpr_notdir(i: Span) -> IResult<Span, PathExpr> {
     let (s, _) = tag("$(notdir").parse(i)?;
     let (s, _) = parse_ws(s)?;
     let (s, (pattern, _)) = parse_pelist_till_delim_with_ws(s, ")", &BRKTOKSWS)?;
-    let (s, _) = opt(parse_ws).parse(s)?;
     log::debug!("parsed notdir: {:?}", pattern);
     Ok((s, PathExpr::from(DollarExprs::NotDir(pattern))))
 }
@@ -1251,22 +1250,21 @@ fn parse_task_statement(i: Span) -> IResult<Span, LocatedStatement> {
             context("task expression", cut(parse_pelist_till_line_end_with_ws)).parse(s)?;
         Ok((s, line.0))
     };
-    // take until enddef or endef occurs
-    let (s, (body, _)) = context(
+    // Keep the source slice before token cleanup normalizes whitespace and references.
+    let start = s;
+    let (s, (body, end)) = context(
         "task expression",
-        cut(many_till(read_lines, preceded(space0, tag("endtask")))),
+        cut(many_till(
+            read_lines,
+            combinator::recognize(preceded(space0, tag("endtask"))),
+        )),
     )
     .parse(s)?;
+    let mut task = TaskDetail::new(name, deps, body);
+    task.raw_recipe = String::from_utf8_lossy(&start.fragment()[..start.offset(&end)]).into();
     let offset = i.offset(&s);
     let (s, _) = multispace0(s)?;
-    Ok((
-        s,
-        (
-            Statement::Task(TaskDetail::new(name, deps, body)),
-            span(i, offset),
-        )
-            .into(),
-    ))
+    Ok((s, (Statement::Task(task), span(i, offset)).into()))
 }
 
 /// parse an assignment expression

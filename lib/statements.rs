@@ -791,6 +791,7 @@ pub(crate) struct TaskDetail {
     target: TaskTarget,
     deps: Vec<PathExpr>,
     body: Vec<Vec<PathExpr>>,
+    pub(crate) raw_recipe: std::sync::Arc<str>,
     search_dirs: Vec<PathDescriptor>,
 }
 
@@ -800,6 +801,7 @@ impl TaskDetail {
             target,
             deps,
             body,
+            raw_recipe: Default::default(),
             search_dirs: Vec::new(),
         }
     }

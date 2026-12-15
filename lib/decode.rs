@@ -181,7 +181,9 @@ pub struct RuleFormulaInstance {
 pub struct TaskInstance {
     name: String,
     deps: Vec<PathExpr>,
-    recipe: Vec<Vec<PathExpr>>,
+    pub(crate) recipe: Vec<Vec<PathExpr>>,
+    pub(crate) input_recipe: Vec<String>,
+    pub(crate) raw_recipe: std::sync::Arc<str>,
     task_loc: RuleRefDescriptor,
     #[allow(dead_code)]
     search_dirs: Vec<PathDescriptor>,
@@ -276,6 +278,8 @@ impl TaskInstance {
             name,
             deps,
             recipe,
+            input_recipe: Vec::new(),
+            raw_recipe: Default::default(),
             task_loc,
             search_dirs,
             env,
@@ -290,6 +294,16 @@ impl TaskInstance {
     #[allow(dead_code)]
     pub(crate) fn get_deps(&self) -> &Vec<PathExpr> {
         &self.deps
+    }
+
+    /// Source body before recipe substitution, when requested.
+    pub fn raw_recipe(&self) -> &str {
+        &self.raw_recipe
+    }
+
+    /// Active commands with wildcard expressions preserved for later input discovery.
+    pub fn input_recipe(&self) -> &[String] {
+        &self.input_recipe
     }
 
     /// Returns the recipe of the task

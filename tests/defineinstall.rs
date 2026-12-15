@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use tupparser::decode::DirSearcher;
+use tupparser::transform::TaskRecipeMode;
 use tupparser::TupParser;
 
 struct Project(PathBuf);
@@ -44,4 +45,37 @@ fn shared_install_recipe_expands_macros_in_each_owner() {
         assert_eq!(task.commands[2].text, "echo \"a b\" && echo c | cat");
         assert_eq!(task.commands[2].line, 7);
     }
+}
+
+#[test]
+fn direct_install_macro_expands_named_variables_without_binding_positional_references() {
+    let root = std::env::temp_dir().join(format!("tuprs-direct-install-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let _project = Project(root.clone());
+    fs::write(root.join("Tupfile.ini"), "").unwrap();
+    let file = root.join("Tupfile");
+    fs::write(
+        &file,
+        concat!(
+            "1 := from_named_map\n",
+            "HWE_INSTALL_ROOTDIR := hw/hwe\n",
+            "define install_udmrt_config\n",
+            "  echo $(HWE_INSTALL_ROOTDIR)/config $1\n",
+            "endef\n",
+            "definetask install :\n",
+            "  $(install_udmrt_config)\n",
+            "endtask\n"
+        ),
+    )
+    .unwrap();
+
+    let mut parser = TupParser::try_new_from(&root, DirSearcher::new_at(&root)).unwrap();
+    let parsed = parser
+        .parse_with_task_mode(&file, TaskRecipeMode::Expanded, &["install".to_owned()])
+        .unwrap();
+    let mut definitions = parsed.task_definitions("install");
+    let recipe = definitions.next().unwrap().get_recipe();
+    assert!(definitions.next().is_none());
+    assert_eq!(recipe.len(), 1);
+    assert_eq!(recipe[0].trim(), "echo hw/hwe/config $1");
 }
