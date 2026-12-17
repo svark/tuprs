@@ -1296,15 +1296,11 @@ fn parse_assignment_expr(i: Span) -> IResult<Span, LocatedStatement> {
     ))
 }
 
-// parse a cached_config statement which helps save current file parsed and substed to a new file
-fn parse_cached_config_statement(i: Span) -> IResult<Span, LocatedStatement> {
-    let s = i;
-    let (s, _) = tag(".cached_config").parse(s)?;
-    let (s, _) = complete(ws0_line_ending).parse(s)?;
-    let (s, _) = multispace0(s)?;
-    log::debug!("parsed cached config");
-    let offset = i.offset(&s);
-    Ok((s, (Statement::CachedConfig, span(i, offset)).into()))
+// Consume the old directive so existing Tupfiles still parse past it.
+fn parse_legacy_cached_config(i: Span) -> IResult<Span, LocatedStatement> {
+    let (s, _) = tag(".cached_config").parse(i)?;
+    let (s, _) = ws0_line_ending(s)?;
+    Ok((s, (Statement::Comment, span(i, i.offset(&s))).into()))
 }
 
 /// parse alternative make-like rule blocks:
@@ -1835,7 +1831,7 @@ pub(crate) fn parse_statement(i: Span) -> IResult<Span, LocatedStatement> {
         complete(parse_pathexpr_define),
         complete(parse_task_statement),
         complete(parse_install),
-        complete(parse_cached_config_statement),
+        complete(parse_legacy_cached_config),
         complete(parse_eval_block),
     ))
     .parse(s)

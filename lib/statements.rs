@@ -452,25 +452,6 @@ pub struct LocatedStatement {
     pub(crate) statement: Statement,
     pub(crate) loc: Loc,
 }
-/// A statement in a tupfile with its location
-#[derive(PartialEq, Debug, Clone)]
-pub struct TupLocatedStatement {
-    located_statement: LocatedStatement,
-    tup_file_desc: TupPathDescriptor,
-}
-
-impl TupLocatedStatement {
-    pub(crate) fn new(located_statement: LocatedStatement, tup_file_desc: TupPathDescriptor) -> TupLocatedStatement {
-        TupLocatedStatement { located_statement, tup_file_desc }
-    }
-    pub(crate) fn get_tup_file_desc(&self) -> &TupPathDescriptor {
-        &self.tup_file_desc
-    }
-    pub(crate) fn get_statement(&self) -> &LocatedStatement {
-        &self.located_statement
-    }
-}
-
 /// Stack of included tupfiles and the location until the statement is found
 #[derive(Clone, Debug, PartialEq, Default, Eq, Hash, Ord, PartialOrd)]
 pub struct IncludeTrail(NonEmpty<TupLoc>);
@@ -890,7 +871,6 @@ pub(crate) enum Statement {
         predecessors: Vec<String>,
         lines: Vec<(u32, Vec<PathExpr>)>,
     },
-    CachedConfig,
     EvalBlock(Vec<PathExpr>),
 }
 

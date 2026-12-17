@@ -1355,7 +1355,7 @@ impl EnvList {
     /// iterator over the env descriptors
     pub fn iter(&self) -> EnvListIter {
         EnvListIter {
-            current: Some(Box::new(self.clone())),
+            current: (!self.env.get_key_str().is_empty()).then(|| Box::new(self.clone())),
         }
     }
 
