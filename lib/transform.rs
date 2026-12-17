@@ -1,6 +1,6 @@
 //! This module has data structures and methods to transform Statements to Statements with substitutions and expansions
 use std::cell::OnceCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::Write;
@@ -241,6 +241,8 @@ pub(crate) struct ParseState {
     pub(crate) load_dirs: Vec<LoadDirEntry>,
     /// current state of env variables to be passed to rules for execution
     pub(crate) cur_env_desc: EnvList,
+    imported_env: Arc<HashMap<String, String>>,
+    parse_env_inputs: Arc<Mutex<BTreeMap<String, Option<u64>>>>,
     /// Cache of statements from previously read Tupfiles
     pub(crate) statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, Arc<StatementsInFile>>>>,
     /// Buffers to store files, groups, bins, env with its id.
@@ -308,58 +310,9 @@ impl CallArgsMap {
         self.call_args.get(k)
     }
 }
-// Default Env to feed into every tupfile
-fn init_env() -> Vec<Env> {
-    let mut def_exported = BTreeSet::new(); // for stable iteration
-    #[cfg(target_os = "windows")]
-    let keys: Vec<&str> = vec![
-        /* NOTE: Please increment PARSER_VERSION if these are modified */
-        "PATH",
-        "HOME",
-        /* Basic Windows variables */
-        "COMSPEC",
-        "PATHEXT",
-        "SYSTEMROOT",
-        "WINDIR",
-        /* Visual Studio variables */
-        "DevEnvDir",
-        "INCLUDE",
-        "LIB",
-        "LIBPATH",
-        "TEMP",
-        "TMP",
-        "VCINSTALLDIR",
-        "=VS[0-9]+COMNTOOLS",
-        "OS",
-        "VSINSTALLDIR",
-        "VCTOOLSINSTALLDIR",
-        "VCTOOLSREDISTDIR",
-        "VCTOOLSVERSION",
-        /* NOTE: Please increment PARSER_VERSION if these are modified */
-    ];
-    #[cfg(not(target_os = "windows"))]
-    let keys = vec!["PATH", "HOME"];
-
-    for k in keys.iter() {
-        if k.starts_with('=') {
-            let k = k.trim_start_matches('=');
-            let mut inserted = false;
-            if let Ok(rb) = regex::RegexBuilder::new(k).build() {
-                if let Some(needle) = std::env::vars().find(|v| rb.is_match(v.0.as_str())) {
-                    def_exported.insert(Env::from(needle.0, needle.1));
-                    inserted = true;
-                }
-            }
-            if inserted {
-                if let Some(val) = std::env::var(k).ok() {
-                    def_exported.insert(Env::from(k.to_string(), val));
-                }
-            }
-        } else if let Some(val) = std::env::var(k).ok() {
-            def_exported.insert(Env::from(k.to_string(), val.clone()));
-        }
-    }
-    def_exported.into_iter().collect()
+/// Fingerprint a parse-time environment value without storing the value in the database.
+pub fn parse_env_signature(value: Option<&str>) -> Option<u64> {
+    value.map(|value| xxhash_rust::xxh3::xxh3_64(value.as_bytes()))
 }
 
 /// Accessor and constructors of ParseState
@@ -416,6 +369,7 @@ impl ParseState {
             task_definitions: self.task_definitions,
             tup_files_read: self.tup_files_read,
             shell_files_written: self.shell_files_written,
+            env_inputs: self.parse_env_inputs.lock().unwrap().clone(),
         })
     }
 
@@ -423,7 +377,6 @@ impl ParseState {
     pub fn new(
         conf_map: &HashMap<String, Vec<PathExpr>>,
         cur_file_desc: TupPathDescriptor,
-        cur_env_desc: Vec<EnvDescriptor>,
         statement_cache: Arc<RwLock<HashMap<TupPathDescriptor, Arc<StatementsInFile>>>>,
         bo: Arc<BufferObjects>,
     ) -> Self {
@@ -469,7 +422,6 @@ impl ParseState {
             resolved_rules: Arc::new(ResolvedRules::new(cur_file_desc.clone())),
             conf_map: Arc::new(conf_map.clone()),
             expr_map: Arc::new(def_vars),
-            cur_env_desc: EnvList::from(cur_env_desc),
             statement_cache: statement_cache.clone(),
             path_buffers: bo,
             cur_tupfile_loc_stack: nonempty![TupLoc::new(&cur_file_desc, &Loc::default())],
@@ -579,7 +531,7 @@ impl ParseState {
     }
     /// Evaluate a variable and return its value. Eager evaluation is preferred over lazy evaluation.
     /// Lazy evaluation is done for functions and `tupconfig` assignments in `conf_map`.
-    /// Environment variable values are directly returned if the key is not found in `expr_map`, `func_map`, or `conf_map`.
+    /// Environment values enter these maps through an explicit import.
     /// If the evaluation fails, an empty string is returned.
     /// Once evaluated, it is stored in `expr_map`.
     pub(crate) fn extract_evaluated_var(
@@ -619,14 +571,6 @@ impl ParseState {
                 })
             })
             .inspect(|x| debug!("lazy (conf) extract_evaluated_var: {:?}", x))
-            .or_else(|| {
-                self.get_env_value(v).map(|val| {
-                    let r = to_pelist(val);
-                    debug!("env value for {:?} is {:?}", v, r);
-                    r
-                })
-            })
-            .inspect(|x| debug!("env extract_evaluated_var: {:?}", x))
             .unwrap_or_else(|| {
                 log::warn!("No substitution found for {}", v);
                 vec![Default::default()]
@@ -652,10 +596,28 @@ impl ParseState {
         Arc::make_mut(&mut self.expr_map).retain(|k, _| old_keys.contains(k));
         Arc::make_mut(&mut self.func_map).retain(|k, _| old_keys.contains(k));
     }
-    pub(crate) fn get_env_value(&self, key: &str) -> Option<String> {
-        self.cur_env_desc
-            .find_key(key)
-            .map(|env| env.get_val_str().to_string())
+    fn read_parse_env(&self, key: &str) -> Option<String> {
+        let value = std::env::var(key).ok();
+        self.parse_env_inputs.lock().unwrap().insert(
+            key.to_owned(),
+            parse_env_signature(value.as_deref()),
+        );
+        value
+    }
+
+    fn set_parse_command_env(&self, command: &mut std::process::Command) {
+        // Tool startup needs these even if no product variables have been imported.
+        #[cfg(windows)]
+        let tools = ["PATH", "COMSPEC", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"];
+        #[cfg(not(windows))]
+        let tools = ["PATH", "TMPDIR"];
+        command.env_clear();
+        for key in tools {
+            if let Some(value) = self.read_parse_env(key) {
+                command.env(key, value);
+            }
+        }
+        command.envs(self.imported_env.iter());
     }
     fn unique_load_dirs(&self) -> impl Iterator<Item = &LoadDirEntry> {
         self.load_dirs.iter()
@@ -706,11 +668,14 @@ impl ParseState {
         let mut buf = BufReader::new(f);
         let mut line = String::new();
         buf.read_line(&mut line).unwrap_or_default();
-        let header = format!("#tup.config sha:{}", hash);
+        let header = format!("#tup.config v2 sha:{}", hash);
         Ok((line, header))
     }
 
     pub(crate) fn read_cached_config(&mut self, path_searcher: &impl PathSearcher) -> bool {
+        if !self.parse_env_inputs.lock().unwrap().is_empty() {
+            return false;
+        }
         let mut read = || -> Result<bool, Error> {
             let mut do_read = false;
             let mut header_str = String::new();
@@ -753,6 +718,9 @@ impl ParseState {
     }
 
     pub(crate) fn write_cached_config(&mut self) {
+        if !self.parse_env_inputs.lock().unwrap().is_empty() {
+            return;
+        }
         let x = self.get_cached_config().clone();
         let mut c = x.into_iter();
         while let Some((tup, p)) = c.next() {
@@ -793,7 +761,7 @@ impl ParseState {
         let f =
             File::create(path).map_err(|e| IoError(e, err_string.clone(), Loc::new(0, 0, 0)))?;
         let mut f = BufWriter::new(f);
-        writeln!(f, "#tup.config sha:{}", sha).expect(err_string.as_str());
+        writeln!(f, "#tup.config v2 sha:{}", sha).expect(err_string.as_str());
         let first_dir = cur_file.get_parent_descriptor();
         for (tup_desc, statements) in self.assignment_cache.iter() {
             if tup_desc != &cur_file {
@@ -1259,13 +1227,13 @@ impl StatementsInFile {
                         cmd.arg(arg);
                     }
                 }
-                let envs = parse_state.get_envs();
                 let tupdir = parse_state.get_tup_dir_desc();
                 let dir = path_buffers
                     .get_root_dir()
                     .join(tupdir.get_path_ref().as_path().as_os_str());
                 if cmd.get_args().len() != 0 {
-                    cmd.envs(envs).current_dir(dir.as_path());
+                    parse_state.set_parse_command_env(&mut cmd);
+                    cmd.current_dir(dir.as_path());
 
                     debug!("running {:?} to fetch more rules", cmd);
                     let output = cmd
@@ -2305,6 +2273,8 @@ impl DollarExprs {
                 );
                 // run sh -c over the args and process stdout
                 let mut cmd = shell(args.clone());
+                m.read_parse_env("SHELL");
+                m.set_parse_command_env(&mut cmd);
                 let tracker = if *track_io {
                     path_searcher.start_shell_trace()
                         .map_err(|e| {
@@ -2955,7 +2925,8 @@ impl LocatedStatement {
                 parse_state.add_env(&id);
             }
             Statement::Import(var, default) => {
-                if let Some(value) = std::env::var(var).ok().or_else(|| default.clone()) {
+                if let Some(value) = parse_state.read_parse_env(var).or_else(|| default.clone()) {
+                    Arc::make_mut(&mut parse_state.imported_env).insert(var.clone(), value.clone());
                     parse_state.assign_eager(var, vec![PathExpr::from(value)], path_searcher);
                 }
             }
@@ -3719,6 +3690,8 @@ pub struct ParsedTupfile {
     installs: Vec<LocatedStatement>,
     tup_files_read: Vec<PathDescriptor>,
     shell_files_written: Vec<PathDescriptor>,
+    /// Environment fingerprints observed while evaluating this Tupfile.
+    pub env_inputs: BTreeMap<String, Option<u64>>,
 }
 
 impl ParsedTupfile {
@@ -4234,18 +4207,12 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
         tup_file_path: P,
         tup_config: Option<&str>,
     ) -> Result<ParseState, Error> {
-        let (tup_desc, env_desc) = self.with_path_buffers_do(|boref| {
-            let tup_desc = boref.add_tup(tup_file_path.as_ref());
-            let env = init_env();
-            let env_desc = env.into_iter().map(|k| boref.add_env_var(k)).collect();
-            (tup_desc, env_desc)
-        });
+        let tup_desc = self.with_path_buffers_do(|boref| boref.add_tup(tup_file_path.as_ref()));
 
         // create a parser state
         let mut ps = ParseState::new(
             &self.config_vars,
             tup_desc.clone(),
-            env_desc,
             self.statement_cache.clone(),
             self.path_buffers.clone(),
         );
