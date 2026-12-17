@@ -515,9 +515,6 @@ pub(crate) fn write_statement<W: Write>(
             }
             write!(writer, "\n")
         }
-        Statement::CachedConfig => {
-            write!(writer, ".cached_config\n")
-        }
     }
 }
 fn write_statements<W: Write>(

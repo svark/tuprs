@@ -94,11 +94,6 @@ pub fn compute_hash<P: AsRef<Path>>(path: P) -> io::Result<String> {
     Ok(hex::encode(result.to_be_bytes()))
 }
 
-fn cached_config_write_set() -> &'static Mutex<HashSet<PathBuf>> {
-    static REGISTRY: OnceLock<Mutex<HashSet<PathBuf>>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashSet::new()))
-}
-
 fn shell<S: AsRef<OsStr>>(cmd: S) -> std::process::Command {
     let shell = {
         static SHELL: OnceLock<OsString> = OnceLock::new();
@@ -254,11 +249,6 @@ pub(crate) struct ParseState {
     grep_globs_read: Vec<GlobPathDescriptor>,
     /// Files written by shell substitutions while parsing this Tupfile.
     pub(crate) shell_files_written: Vec<PathDescriptor>,
-    /// cached config information that stores substituted parse state to a config file
-    /// Only absolute paths (from build root) must be present such files or lazy assignments
-    pub(crate) cached_config: Vec<(TupPathDescriptor, PathDescriptor)>,
-    /// tupfiles that requested cached config output
-    pub(crate) cached_config_roots: HashSet<TupPathDescriptor>,
     /// include edges observed while parsing (child -> parents)
     pub(crate) include_parent_map: HashMap<TupPathDescriptor, HashSet<TupPathDescriptor>>,
     /// map temp Tupfiles (generated during substitution) back to the owning Tupfile
@@ -275,8 +265,6 @@ pub(crate) struct ParseState {
     pending_rules: Arc<Vec<LocatedStatement>>,
     install_tasks: Vec<InstallTask>,
     resolved_rules: Arc<ResolvedRules>,
-    // cached list of assignment statements
-    pub(crate) assignment_cache: Arc<HashMap<TupPathDescriptor, Vec<TupLocatedStatement>>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -452,26 +440,6 @@ impl ParseState {
     pub(crate) fn is_in_expression(&self) -> bool {
         matches!(self.parse_context, ParseContext::Expression)
     }
-    pub(crate) fn record_assignments_for_cached_config(&mut self, statement: &LocatedStatement) {
-        if self.get_cached_config().is_empty() {
-            return;
-        }
-        let cur_file_desc = self.get_cur_file_desc().clone();
-        let cached_configs = self.get_cached_config().clone();
-        for cc in cached_configs.into_iter() {
-            Arc::make_mut(&mut self.assignment_cache)
-                .entry(cc.0)
-                .or_default()
-                .push(TupLocatedStatement::new(
-                    statement.clone(),
-                    cur_file_desc.clone(),
-                ));
-        }
-    }
-
-    fn get_cached_config(&self) -> &Vec<(TupPathDescriptor, PathDescriptor)> {
-        &self.cached_config
-    }
     fn owner_for_desc(&self, desc: &TupPathDescriptor) -> TupPathDescriptor {
         self.tempfile_owner_map
             .get(desc)
@@ -493,15 +461,6 @@ impl ParseState {
     fn register_temp_owner(&mut self, temp: &TupPathDescriptor) {
         let owner = self.current_owner();
         self.tempfile_owner_map.insert(temp.clone(), owner);
-    }
-    fn set_cached_config(&mut self, path: Option<PathDescriptor>) {
-        let tup_path_desc: TupPathDescriptor = self.get_cur_file_desc().clone();
-        self.cached_config_roots.insert(tup_path_desc.clone());
-        path.map(|p| (tup_path_desc, p))
-            .iter()
-            .for_each(|(tup, p)| {
-                self.cached_config.push((tup.clone(), p.clone()));
-            });
     }
     pub(crate) fn get_include_path_str(&self) -> String {
         let mut buf = Vec::new();
@@ -655,132 +614,6 @@ impl ParseState {
             let (is_dir, dbid) = path_searcher.is_dir(&dirid_pd);
             if is_dir {
                 self.add_load_dir(dirid_pd, dbid);
-            }
-        }
-        Ok(())
-    }
-
-    fn read_cached_config_at(&self, fullpath: &Path) -> Result<(String, String), Error> {
-        let hash = get_sha256_hash(self.get_cur_file())?;
-        // read the first line of the file and compare with the hash
-        let f = File::open(fullpath)
-            .map_err(|e| Error::new_path_search_error(format!("{}", e.to_string())))?;
-        let mut buf = BufReader::new(f);
-        let mut line = String::new();
-        buf.read_line(&mut line).unwrap_or_default();
-        let header = format!("#tup.config v2 sha:{}", hash);
-        Ok((line, header))
-    }
-
-    pub(crate) fn read_cached_config(&mut self, path_searcher: &impl PathSearcher) -> bool {
-        if !self.parse_env_inputs.lock().unwrap().is_empty() {
-            return false;
-        }
-        let mut read = || -> Result<bool, Error> {
-            let mut do_read = false;
-            let mut header_str = String::new();
-            let fullpath = self.get_cur_file().with_extension("temp-config.tup");
-            if std::fs::exists(fullpath.as_path()).unwrap_or(false) {
-                debug!("reading cached config from {:?}", fullpath);
-                let cached_config_metadata =
-                    std::fs::metadata(fullpath.as_path()).map_err(|e| {
-                        IoError(e, "Could not read metadata".to_string(), Loc::default())
-                    })?;
-                let cached_config_modified = cached_config_metadata.modified().unwrap();
-
-                let tupfile_metadata = std::fs::metadata(self.get_cur_file()).map_err(|e| {
-                    IoError(e, "Could not read metadata".to_string(), Loc::default())
-                })?;
-                let tupfile_modified = tupfile_metadata.modified().unwrap();
-                if cached_config_modified < tupfile_modified {
-                    debug!("cached config is older than tupfile");
-                    return Ok(false);
-                }
-                let (line, header) = self.read_cached_config_at(&fullpath)?;
-                if line.trim() == header {
-                    do_read = true;
-                    if self.conf_map.contains_key(header.as_str()) {
-                        // we already have the config in memory
-                        return Ok(true);
-                    }
-                    header_str = header;
-                }
-            }
-            if do_read {
-                load_temp_config(fullpath.as_path(), self, path_searcher)?;
-                Arc::make_mut(&mut self.conf_map).insert(header_str, vec![]);
-                Ok(true)
-            } else {
-                Ok(false)
-            }
-        };
-        read().unwrap_or_default()
-    }
-
-    pub(crate) fn write_cached_config(&mut self) {
-        if !self.parse_env_inputs.lock().unwrap().is_empty() {
-            return;
-        }
-        let x = self.get_cached_config().clone();
-        let mut c = x.into_iter();
-        while let Some((tup, p)) = c.next() {
-            if tup.ne(self.get_cur_file_desc()) {
-                continue;
-            }
-            let cur_file = self.get_cur_file();
-            let cur_file_desc = self.get_cur_file_desc().clone();
-            //let extn = cur_file.extension().unwrap_or_default();
-            let fullpath = cur_file.with_extension("temp-config.tup");
-            let should_write = cached_config_write_set()
-                .lock()
-                .map(|mut r| r.insert(fullpath.clone()))
-                .unwrap_or(false);
-            if !should_write {
-                debug!("cached config already written for {:?}", fullpath);
-                continue;
-            }
-            let path = p.get_path_ref();
-            debug!("writing cached config to {:?} for tup: {:?}", path, tup);
-            let _ = get_sha256_hash(&cur_file).and_then(|hash| {
-                self.dump_vars(&fullpath, hash.as_str(), cur_file_desc.clone())?;
-                self.clear_assignments(cur_file_desc.clone());
-                Ok(())
-            });
-        }
-    }
-    // Dump all variable to a file
-    pub(crate) fn dump_vars(
-        &self,
-        path: &Path,
-        sha: &str,
-        cur_file: TupPathDescriptor,
-    ) -> Result<(), Error> {
-        use std::io::Write;
-        log::warn!("Writing cached config to {:?}", path);
-        let err_string = format!("Could not write to cached config {:?}", path);
-        let f =
-            File::create(path).map_err(|e| IoError(e, err_string.clone(), Loc::new(0, 0, 0)))?;
-        let mut f = BufWriter::new(f);
-        writeln!(f, "#tup.config v2 sha:{}", sha).expect(err_string.as_str());
-        let first_dir = cur_file.get_parent_descriptor();
-        for (tup_desc, statements) in self.assignment_cache.iter() {
-            if tup_desc != &cur_file {
-                continue;
-            }
-            for tup_loc_statement in statements.iter() {
-                let loc_statement = tup_loc_statement.get_statement();
-                let tup_file_desc = tup_loc_statement.get_tup_file_desc();
-                if tup_file_desc.get_parent_descriptor().ne(&first_dir) {
-                    return Err(Error::UserError(
-                        "Deep cached configs across folders are not supported".to_owned(),
-                        TupLoc::new(tup_file_desc, loc_statement.get_loc()),
-                    ));
-                }
-
-                let res = write!(f, "{}", loc_statement);
-                if let Err(e) = res {
-                    return Err(IoError(e, err_string, Loc::new(0, 0, 0)));
-                }
             }
         }
         Ok(())
@@ -1143,12 +976,6 @@ impl ParseState {
         self.expr_map.contains_key(v) && pe_value_is_non_empty(self.expr_map.get(v).unwrap())
             || self.func_map.contains_key(v) && self.func_map.get(v).unwrap().len() > 0
             || self.conf_map.contains_key(v) && self.conf_map.get(v).unwrap().len() > 0
-    }
-
-    fn clear_assignments(&mut self, cur_file_desc: TupPathDescriptor) {
-        if self.assignment_cache.contains_key(&cur_file_desc) {
-            Arc::make_mut(&mut self.assignment_cache).remove(&cur_file_desc);
-        }
     }
 }
 
@@ -2785,35 +2612,6 @@ impl ExpandMacro for Link {
     }
 }
 
-pub(crate) fn load_temp_config(
-    conf_file: &Path,
-    parse_state: &mut ParseState,
-    path_searcher: &impl PathSearcher,
-) -> Result<(), Error> {
-    for LocatedStatement { statement, .. } in parse_tupfile(conf_file)?.iter() {
-        if let Statement::AssignExpr {
-            left,
-            right,
-            assignment_type,
-        } = statement
-        {
-            match assignment_type {
-                AssignmentType::Lazy => parse_state.assign_lazy(left.name.as_str(), right.clone()),
-                AssignmentType::Immediate => {
-                    parse_state.assign_eager(left.name.as_str(), right.clone(), path_searcher)
-                }
-                AssignmentType::Append => {
-                    parse_state.append_assign(left.name.as_str(), right.clone(), path_searcher)
-                }
-                AssignmentType::Conditional => {
-                    parse_state.conditional_assign(left.name.as_str(), right.clone())
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
 impl SubstPEs for EqCond {
     type Output = Self;
     fn subst_pe(&self, m: &mut ParseState, path_searcher: &impl PathSearcher) -> Self::Output
@@ -2840,17 +2638,6 @@ impl SubstPEs for Condition {
         }
     }
 }
-/// Compute SHA256 hash of a file
-fn get_sha256_hash(path: &Path) -> Result<String, Error> {
-    let sha = compute_hash(path).map_err(|e| {
-        Error::new_path_search_error(format!(
-            "failed to compute sha256 hash for path:{:?} due to {}",
-            path, e
-        ))
-    })?;
-    Ok(sha)
-}
-
 impl LocatedStatement {
     pub(crate) fn subst(
         &self,
@@ -2867,7 +2654,6 @@ impl LocatedStatement {
                 right,
                 assignment_type,
             } => {
-                parse_state.record_assignments_for_cached_config(self);
                 Self::subst_assign(
                     parse_state,
                     path_searcher,
@@ -2994,27 +2780,6 @@ impl LocatedStatement {
             }
             Statement::Task(t) => {
                 Self::subst_task(parse_state, path_searcher, loc, t)?;
-            }
-            Statement::CachedConfig => {
-                let p = parse_state.get_cur_file();
-                let conf_path = p.with_extension("temp-config.tup");
-                let filepathbo = parse_state.with_path_buffers_do(|bo| {
-                    match bo.add_abs(conf_path.to_string_lossy().as_ref()) {
-                        Ok(pd) => Some(pd),
-                        Err(e) => {
-                            let e = Err::with_context(
-                                e,
-                                format!(
-                                    "while adding absolute path for cached config {:?}",
-                                    conf_path
-                                ),
-                            );
-                            log::error!("{}", e);
-                            None
-                        }
-                    }
-                });
-                parse_state.set_cached_config(filepathbo.clone());
             }
         }
         Ok(StatementsInFile::default())
@@ -3281,19 +3046,12 @@ impl LocatedStatement {
         parse_state.switch_tupfile_and_process(
             p.path_descriptor_ref(),
             |parse_state| -> Result<StatementsInFile, Error> {
-                if parse_state.read_cached_config(path_searcher) {
-                    Ok(StatementsInFile::default())
-                } else {
-                    if parse_state.get_cur_file().extension() == Some(OsStr::new("lua")) {
-                        let statements = parse_script(parse_state, path_searcher, false)?;
-                        return Ok(parse_state.to_statements_in_file(statements));
-                    }
-                    let include_stmts =
-                        get_or_insert_parsed_statements(path_searcher.get_root(), parse_state)?;
-                    let stat = include_stmts.subst(parse_state, path_searcher)?;
-                    parse_state.write_cached_config();
-                    Ok(stat)
+                if parse_state.get_cur_file().extension() == Some(OsStr::new("lua")) {
+                    let statements = parse_script(parse_state, path_searcher, false)?;
+                    return Ok(parse_state.to_statements_in_file(statements));
                 }
+                get_or_insert_parsed_statements(path_searcher.get_root(), parse_state)?
+                    .subst(parse_state, path_searcher)
             },
         )
     }
