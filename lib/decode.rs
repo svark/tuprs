@@ -1324,6 +1324,7 @@ fn get_deglobbed_rule(
         bin: bin_desc,
         group: group_desc,
         rule_ref: rule_ref.clone(),
+        max_parallel: rule_ctx.max_parallel,
         env: env.clone(),
         search_dirs: search_dirs.to_vec(),
         tupfiles_read: tupfiles_read.to_vec(),
@@ -1357,6 +1358,7 @@ pub struct ResolvedLink {
     bin: Option<BinDescriptor>,
     /// Tupfile and location where the rule was found
     rule_ref: RuleRefDescriptor,
+    max_parallel: Option<std::num::NonZeroU32>,
     /// Env(environment) needed by this rule
     env: EnvList,
     /// Vpaths
@@ -1384,6 +1386,7 @@ impl ResolvedLink {
             group: None,
             bin: None,
             rule_ref: Default::default(),
+            max_parallel: None,
             env: Default::default(),
             search_dirs: vec![],
             tupfiles_read: vec![],
@@ -1442,7 +1445,12 @@ impl ResolvedLink {
         &self.rule_ref
     }
 
-    /// returns ids of excluded patterns
+    /// Maximum concurrent jobs produced by the declaration of this rule.
+    pub fn max_parallel(&self) -> Option<std::num::NonZeroU32> {
+        self.max_parallel
+    }
+
+    /// Returns IDs of excluded targets.
     pub fn get_excluded_targets(&self) -> &Vec<PathDescriptor> {
         &self.excluded_targets
     }
@@ -1779,6 +1787,7 @@ struct RuleContext<'a, 'c, 'd> {
     secondary_inp: &'c [InputResolvedType],
     search_dirs: &'a [PathDescriptor],
     tupfiles_read: &'d [TupPathDescriptor],
+    max_parallel: Option<std::num::NonZeroU32>,
 }
 
 impl<'a, 'c, 'd> RuleContext<'a, 'c, 'd> {
@@ -1941,6 +1950,7 @@ impl LocatedStatement {
                         target: t,
                         rule_formula,
                         pos: rule_position,
+                        max_parallel,
                     },
                     env,
                     search_dirs,
@@ -2006,6 +2016,7 @@ impl LocatedStatement {
                 secondary_inp: secondinpdec.as_slice(),
                 search_dirs: search_dirs.as_slice(),
                 tupfiles_read: tupfiles_read.as_slice(),
+                max_parallel: *max_parallel,
             };
             let for_each = s.for_each;
             // Never substitute %f with an unresolved path in an install command.
