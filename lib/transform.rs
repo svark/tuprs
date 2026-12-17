@@ -2836,6 +2836,7 @@ impl ExpandMacro for Link {
             target,
             rule_formula: RuleFormula::new_from_parts(desc, formulae),
             pos,
+            max_parallel: self.max_parallel,
         })
     }
 }

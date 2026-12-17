@@ -152,6 +152,14 @@ pub struct ScriptRuleCommand {
     display_fn: String,
     command: String,
     verify_output_presence: bool,
+    max_parallel: Option<std::num::NonZeroU32>,
+}
+
+fn lua_max_parallel(outputs: &mlua::Table) -> mlua::Result<Option<std::num::NonZeroU32>> {
+    outputs.get::<Option<u32>>("max_parallel")?.map(|limit| {
+        std::num::NonZeroU32::new(limit)
+            .ok_or_else(|| mlua::Error::runtime("max_parallel must be a positive integer"))
+    }).transpose()
 }
 
 impl ScriptInputBuilder {
@@ -406,6 +414,7 @@ impl<Q: PathSearcher> TupScriptContext<'_, '_, Q> {
         state
             .resolve_pending_rules(self.path_searcher)
             .map_err(mlua::Error::external)?;
+        let max_parallel = rule_command.max_parallel;
         let rule_formula = rule_command.build()?;
         let mut target = out.build();
         source.primary = parse_script_variables(source.primary)?;
@@ -418,6 +427,7 @@ impl<Q: PathSearcher> TupScriptContext<'_, '_, Q> {
             target,
             rule_formula,
             pos: nonempty![TupLoc::new(cur_file_desc, &Loc::new(lineno, 0, 0))].into(),
+            max_parallel,
         };
         let env = state.cur_env_desc.clone();
         let statement = LocatedStatement {
@@ -637,6 +647,7 @@ impl<Q: PathSearcher> UserData for TupScriptContext<'_, '_, Q> {
                 rulcmd.verify_output_presence = t
                     .get::<Option<bool>>("verify_output_presence")?
                     .unwrap_or_default();
+                rulcmd.max_parallel = lua_max_parallel(t)?;
                 outputs.add_extra_outputs(t)?;
                 t.clone().pairs().for_each(|x| {
                     if let Ok((k, ref v)) = x {
@@ -782,6 +793,7 @@ impl<Q: PathSearcher> UserData for TupScriptContext<'_, '_, Q> {
                     rulcmd.verify_output_presence = t
                         .get::<Option<bool>>("verify_output_presence")?
                         .unwrap_or_default();
+                    rulcmd.max_parallel = lua_max_parallel(t)?;
                     outputs.add_extra_outputs(t)?;
                     t.clone().pairs().for_each(|x| {
                         if let Ok((k, ref v)) = x {

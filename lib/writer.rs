@@ -486,6 +486,10 @@ pub(crate) fn write_statement<W: Write>(
             writeln!(writer, "#-")
         }
         Statement::Rule(l, _, _) => {
+            if let Some(limit) = l.max_parallel {
+                writeln!(writer, ".MAXPARALLEL {limit}")?;
+                write!(writer, "{}", "    ".repeat(num_padding))?;
+            }
             l.write_fmt(writer)?;
             write!(writer, "\n")
         }

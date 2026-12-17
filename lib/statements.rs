@@ -420,6 +420,7 @@ pub(crate) struct Link {
     pub target: Target,
     pub rule_formula: RuleFormula,
     pub pos: IncludeTrail,
+    pub max_parallel: Option<std::num::NonZeroU32>,
 }
 
 impl From<NonEmpty<TupLoc>> for IncludeTrail {
@@ -1254,10 +1255,7 @@ impl Cat for &Statement {
         match self {
             Statement::Rule(
                 Link {
-                    source: _,
-                    target: _,
-                    rule_formula: r,
-                    pos: _,
+                    rule_formula: r, ..
                 },
                 ..,
             ) => r.cat(),

@@ -2,6 +2,7 @@ use crate::nom::Parser;
 use nom::AsChar;
 /// This module handles tokenizing and parsing of statements in a tupfile using nom
 use std::collections::VecDeque;
+use std::num::NonZeroU32;
 use std::path::Path;
 
 use combinator::eof;
@@ -1605,6 +1606,32 @@ fn parse_primary_output0(i: Span) -> IResult<Span, (Vec<PathExpr>, bool)> {
     Ok((s, (v0.0, has_more)))
 }
 
+fn parse_max_parallel_rule(i: Span) -> IResult<Span, LocatedStatement> {
+    let (s, _) = terminated(tag(".MAXPARALLEL"), peek(alt((space1, line_ending, eof)))).parse(i)?;
+    let (s, limit) = cut(context(
+        ".MAXPARALLEL expects a positive integer on its own line",
+        delimited(
+            space1,
+            combinator::map_res(complete::digit1, |digits| {
+                from_utf8(digits)
+                    .ok()
+                    .and_then(|n| n.parse::<NonZeroU32>().ok())
+                    .ok_or(())
+            }),
+            (space0, opt(preceded(tag("#"), not_line_ending)), line_ending),
+        ),
+    )).parse(s)?;
+    let (s, _) = space0(s)?;
+    let (s, mut statement) = cut(context(
+        ".MAXPARALLEL must be followed by a rule",
+        alt((parse_rule, parse_define_foreach_rule, parse_define_rule)),
+    )).parse(s)?;
+    if let Statement::Rule(link, ..) = &mut statement.statement {
+        link.max_parallel = Some(limit);
+    }
+    Ok((s, statement))
+}
+
 /// parse a rule expression of the form
 /// \[install\] : \[foreach\] \[inputs\] \[ \| order-only inputs\] \|\> command \|\> \[outputs\] \[ | extra outputs\] \[exclusions\] \[<group>\] \[{bin}\]
 pub(crate) fn parse_rule(i: Span) -> IResult<Span, LocatedStatement> {
@@ -1790,6 +1817,7 @@ pub(crate) fn parse_statement(i: Span) -> IResult<Span, LocatedStatement> {
     log_line(s)?;
     alt((
         complete(parse_comment),
+        complete(parse_max_parallel_rule),
         complete(parse_include),
         complete(parse_include_rules),
         complete(parse_define_foreach_rule),
