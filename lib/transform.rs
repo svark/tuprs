@@ -1447,6 +1447,29 @@ fn to_regex_replacement(pat: &str) -> String {
     regex_pattern
 }
 
+fn unix_library_group_input(argument: &str) -> Option<&str> {
+    let path = argument
+        .strip_prefix('"')
+        .and_then(|path| path.strip_suffix('"'))
+        .unwrap_or(argument);
+    let name = path.rsplit(['/', '\\']).next()?.strip_prefix("lib")?;
+    let (stem, suffix) = name.rsplit_once('.')?;
+    // Keep the library suffix for formatpath's %B, including for dotted stems.
+    if !stem.is_empty() && matches!(suffix, "a" | "so" | "dylib") {
+        return Some(name);
+    }
+
+    let (stem, version) = name.rsplit_once(".so.")?;
+    if stem.is_empty()
+        || !version
+            .split('.')
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_digit()))
+    {
+        return None;
+    }
+    Some(&name[..stem.len() + ".so".len()])
+}
+
 impl DollarExprs {
     fn subst_callargs(&self, m: &mut CallArgsMap) -> PathExpr {
         match self {
@@ -1710,11 +1733,13 @@ impl DollarExprs {
                     if body_frag_str.starts_with("-LIBPATH") {
                         continue;
                     }
-                    let rest = body_frag_str.strip_prefix("-l");
-                    if rest.is_none() {
-                        result.extend(body_frag.iter().cloned());
+                    if let Some(name) = body_frag_str
+                        .strip_prefix("-l")
+                        .or_else(|| unix_library_group_input(&body_frag_str))
+                    {
+                        result.push(PathExpr::from(name.to_owned()));
                     } else {
-                        result.push(PathExpr::from(rest.unwrap().to_string()));
+                        result.extend(body_frag.iter().cloned());
                     }
                     result.push(PathExpr::Sp1);
                 }
