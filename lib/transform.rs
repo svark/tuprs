@@ -342,6 +342,8 @@ impl ParseState {
             expand_task_body(&mut task, &body, &mut state, path_searcher)?;
             self.task_definitions.push((name, task));
         }
+        let max_parallel = self.read_job_limit("TUP_MAX_PARALLEL", path_searcher)?;
+        let job_memory_mib = self.read_job_limit("TUP_JOB_MEMORY_MIB", path_searcher)?;
         let mut rules = Arc::unwrap_or_clone(self.resolved_rules);
         rules.globs_read.extend(self.grep_globs_read);
         rules.globs_read.sort();
@@ -358,7 +360,26 @@ impl ParseState {
             tup_files_read: self.tup_files_read,
             shell_files_written: self.shell_files_written,
             env_inputs: self.parse_env_inputs.lock().unwrap().clone(),
+            max_parallel,
+            job_memory_mib,
         })
+    }
+
+    fn read_job_limit(
+        &mut self,
+        name: &str,
+        searcher: &impl PathSearcher,
+    ) -> Result<Option<std::num::NonZeroU32>, Error> {
+        let value = self.extract_evaluated_var(name, searcher).cat();
+        match value.trim() {
+            "" => Ok(None),
+            value => value.parse().map(Some).map_err(|_| {
+                Error::UserError(
+                    format!("{name} must be a positive integer"),
+                    self.get_current_tup_loc().clone(),
+                )
+            }),
+        }
     }
 
     /// Initialize ParseState for var-substitution in given file `cur_file_desc`
@@ -3476,6 +3497,10 @@ pub struct ParsedTupfile {
     shell_files_written: Vec<PathDescriptor>,
     /// Environment fingerprints observed while evaluating this Tupfile.
     pub env_inputs: BTreeMap<String, Option<u64>>,
+    /// Maximum number of jobs from this Tupfile that may run at once.
+    pub max_parallel: Option<std::num::NonZeroU32>,
+    /// Estimated memory in MiB for each job emitted by this Tupfile.
+    pub job_memory_mib: Option<std::num::NonZeroU32>,
 }
 
 impl ParsedTupfile {
