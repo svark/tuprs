@@ -1042,7 +1042,7 @@ impl PathBuffers for BufferObjects {
 
     fn add_env(&self, e: Cow<Env>) -> EnvDescriptor {
         let e = e.into_owned();
-        debug!("adding env {:?}", e);
+        debug!("adding env {}", e.get_key_str());
         EnvDescriptor(EnvBufferObject::add_ref(e))
     }
 
@@ -1150,7 +1150,7 @@ impl PathBuffers for BufferObjects {
     /// add environment variable to the list of variables active in current tupfile until now
     /// This appends a new env var current list of env vars.
     fn add_env_var(&self, var: Env) -> EnvDescriptor {
-        debug!("add env var {} in ebo ", var);
+        debug!("add env var {}", var.get_key_str());
         EnvBufferObject::add_ref(var).into()
     }
 
@@ -1256,22 +1256,22 @@ impl PathBuffers for BufferObjects {
         b.get().get_name().into()
     }
 }
-/// Chain of env descriptors accumulated by the parser until a rule.
+/// The final exports are shared by all rules from one Tupfile.
 #[derive(Debug, Clone, Default)]
 pub struct EnvList {
     env: EnvDescriptor,
-    prevs: Option<Box<EnvList>>,
+    prevs: Option<Arc<EnvList>>,
 }
 /// Iterator for EnvList
 pub struct EnvListIter {
-    current: Option<Box<EnvList>>,
+    current: Option<Arc<EnvList>>,
 }
 impl Iterator for EnvListIter {
     type Item = EnvDescriptor;
 
     fn next(&mut self) -> Option<Self::Item> {
         if let Some(node) = self.current.take() {
-            self.current = node.prevs;
+            self.current = node.prevs.clone();
             Some(node.env.clone())
         } else {
             None
@@ -1338,9 +1338,9 @@ impl EnvList {
         if self.prevs.is_none() && self.env.eq(&EnvDescriptor::default()) {
             self.env = env;
         } else {
-            let boxed_self = Box::new(self.clone_());
+            let prev = Arc::new(self.clone_());
             self.env = env;
-            self.prevs = Some(boxed_self);
+            self.prevs = Some(prev);
         }
     }
 
@@ -1355,7 +1355,7 @@ impl EnvList {
     /// iterator over the env descriptors
     pub fn iter(&self) -> EnvListIter {
         EnvListIter {
-            current: (!self.env.get_key_str().is_empty()).then(|| Box::new(self.clone())),
+            current: (!self.env.get_key_str().is_empty()).then(|| Arc::new(self.clone())),
         }
     }
 

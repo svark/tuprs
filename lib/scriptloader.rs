@@ -61,7 +61,7 @@ A forwarding wrapper around tup.frule. inputs and outputs must always be tables,
 
 tup.export(variable)
 Returns: none
-Adds the environment variable named variable to the export list for future rules. See the Tup manual for more information.
+Exports the named variable to commands owned by this Tupfile.
 
 tup.creategitignore()
 Returns: none
@@ -377,12 +377,6 @@ impl<Q: PathSearcher> TupScriptContext<'_, '_, Q> {
         self.path_searcher
     }
 
-    pub fn export(&self, var: String) {
-        let mut state = self.parse_state.borrow_mut();
-        let id = state.path_buffers.add_env_var(Env::new(var));
-        state.add_env(&id);
-    }
-
     pub fn for_each_rule(
         &self,
         lineno: u32,
@@ -429,9 +423,8 @@ impl<Q: PathSearcher> TupScriptContext<'_, '_, Q> {
             pos: nonempty![TupLoc::new(cur_file_desc, &Loc::new(lineno, 0, 0))].into(),
             max_parallel,
         };
-        let env = state.cur_env_desc.clone();
         let statement = LocatedStatement {
-            statement: Rule(l, env, vec![]),
+            statement: Rule(l, Default::default(), vec![]),
             loc: Loc::new(lineno, 0, 0),
         };
         let statements = statement
@@ -568,8 +561,10 @@ impl<Q: PathSearcher> UserData for TupScriptContext<'_, '_, Q> {
 
         methods.add_method("export", |_, ctx, var: (mlua::LuaString,)| {
             let varstr = var.0.to_string_lossy().to_string();
-            ctx.export(varstr);
-            Ok(())
+            ctx.parse_state
+                .borrow_mut()
+                .set_export(&varstr, true)
+                .map_err(mlua::Error::external)
         });
 
         methods.add_method("rule", |lua_ctx, ctx, inps1: Variadic<Value>| {

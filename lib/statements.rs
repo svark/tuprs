@@ -844,6 +844,7 @@ pub(crate) enum Statement {
         left: Ident,
         right: Vec<PathExpr>,
         assignment_type: AssignmentType,
+        export: bool,
     },
     IfElseEndIf {
         then_elif_statements: Vec<CondThenStatements>,
@@ -855,7 +856,7 @@ pub(crate) enum Statement {
     Rule(Link, EnvList, Vec<PathDescriptor>),
     Message(Vec<PathExpr>, Level),
     MacroRule(String, Link), /* !macro = [inputs] | [order-only inputs] |> command |> [outputs] */
-    Export(String),
+    Export { names: Vec<PathExpr>, export: bool },
     Import(String, Option<String>),
     Preload(Vec<PathExpr>),
     //SearchDir(Vec<PathExpr>, Vec<PathExpr>),

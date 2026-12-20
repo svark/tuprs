@@ -1028,19 +1028,18 @@ fn parse_message(i: Span) -> IResult<Span, LocatedStatement> {
     Ok((s, (Statement::Message(r.0, level), span(i, offset)).into()))
 }
 
-// parse export expression
-// export VARIABLE
 fn parse_export(i: Span) -> IResult<Span, LocatedStatement> {
-    let s = i;
-    let (s, _) = tag("export").parse(s)?;
-    let (s, _) = sp1(s)?;
-    let (s, r) = context("export expression", cut(take_while(is_ident))).parse(s)?;
-    let offset = i.offset(&s);
-    let (s, _) = multispace0(s)?;
-    let raw = std::str::from_utf8(r.as_bytes()).unwrap();
+    let (s, export) = alt((value(true, tag("export")), value(false, tag("unexport")))).parse(i)?;
+    let (s, _) = alt((sp1, peek(line_ending), eof)).parse(s)?;
+    if export {
+        if let Ok(assignment) = parse_assignment_expr(i, s, true) {
+            return Ok(assignment);
+        }
+    }
+    let (s, (names, _)) = parse_pelist_till_line_end_or_comment_with_ws(s)?;
     Ok((
         s,
-        (Statement::Export(raw.to_owned()), span(i, offset)).into(),
+        (Statement::Export { names, export }, span(i, i.offset(&s))).into(),
     ))
 }
 
@@ -1269,14 +1268,22 @@ fn parse_task_statement(i: Span) -> IResult<Span, LocatedStatement> {
 }
 
 /// parse an assignment expression
-fn parse_assignment_expr(i: Span) -> IResult<Span, LocatedStatement> {
-    let s = i;
+fn parse_assignment_expr<'a>(
+    i: Span<'a>,
+    s: Span<'a>,
+    export: bool,
+) -> IResult<Span<'a>, LocatedStatement> {
     // parse the left side of the assignment
-    let (s, left) = parse_ident(s)?;
-    let (s, _) = opt(sp1).parse(s)?;
+    let (s, mut left) = parse_ident(s)?;
+    let (s, space) = opt(sp1).parse(s)?;
     let (s, op) = alt((tag(":="), tag("?="), tag("+="), tag("="))).parse(s)?;
+    let mut op = std::str::from_utf8(op.fragment()).unwrap();
+    // '+' and '?' are also identifier characters in assignments without spaces.
+    if space.is_none() && op == "=" && left.name.ends_with(['+', '?']) {
+        op = if left.name.pop() == Some('+') { "+=" } else { "?=" };
+    }
     log::debug!("parsing assignment expression with lhs {:?}", left.name);
-    log::debug!("op:{:?}", std::str::from_utf8(op.fragment()).unwrap_or(""));
+    log::debug!("op:{op}");
     let (s, _) = opt(sp1).parse(s)?;
     let (s, r) = complete(parse_pelist_till_line_end_or_comment_with_ws).parse(s)?;
     log::debug!("and rhs: {:?}", r);
@@ -1288,7 +1295,8 @@ fn parse_assignment_expr(i: Span) -> IResult<Span, LocatedStatement> {
             Statement::AssignExpr {
                 left,
                 right,
-                assignment_type: AssignmentType::from_str(from_utf8(op).unwrap_or_default()),
+                assignment_type: AssignmentType::from_str(op),
+                export,
             },
             span(i, offset),
         )
@@ -1818,7 +1826,7 @@ pub(crate) fn parse_statement(i: Span) -> IResult<Span, LocatedStatement> {
         complete(parse_include_rules),
         complete(parse_define_foreach_rule),
         complete(parse_define_rule),
-        complete(parse_assignment_expr),
+        complete(|i| parse_assignment_expr(i, i, false)),
         complete(parse_message),
         complete(parse_rule),
         complete(parse_if_else_endif),

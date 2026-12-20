@@ -383,7 +383,11 @@ pub(crate) fn write_statement<W: Write>(
             left,
             right,
             assignment_type,
+            export,
         } => {
+            if *export {
+                write!(writer, "export ")?;
+            }
             let left_str = left.to_string();
             write!(writer, "{} {} ", left_str, assignment_type.to_str())?;
             write_pathexprs(writer, &right)?;
@@ -479,8 +483,13 @@ pub(crate) fn write_statement<W: Write>(
             write_pathexprs(writer, body)?;
             write!(writer, "\n")
         }
-        Statement::Export(var) => {
-            write!(writer, "export {}\n", var)
+        Statement::Export { names, export } => {
+            write!(writer, "{}", if *export { "export" } else { "unexport" })?;
+            if !names.is_empty() {
+                write!(writer, " ")?;
+                write_pathexprs(writer, names)?;
+            }
+            writeln!(writer)
         }
         Statement::Comment => {
             writeln!(writer, "#-")

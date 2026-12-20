@@ -12,6 +12,86 @@ impl Drop for Project {
 }
 
 #[test]
+fn final_exports_apply_to_rules_and_installs_across_includes() {
+    let root = std::env::temp_dir().join(format!("tuprs-exports-{}", std::process::id()));
+    fs::create_dir(&root).unwrap();
+    let _project = Project(root.clone());
+    fs::write(root.join("Tupfile.ini"), "").unwrap();
+    fs::write(
+        root.join("exports.tup"),
+        concat!(
+            "export LATE = $(BASE)\n",
+            "export EARLY := $(BASE)\n",
+            "export EARLY+=two words\n",
+            "export DEFAULT?=fallback\n",
+            "export DEFAULT ?=ignored\n",
+            "NAMES := EMPTY MISSING_TEST_NAME\n",
+            "export $(NAMES) OTHER\n",
+            "export\n",
+            "unexport EXCLUDED\n",
+        ),
+    )
+    .unwrap();
+    let file = root.join("Tupfile");
+    fs::write(root.join("input"), "").unwrap();
+    fs::write(
+        &file,
+        concat!(
+            ": input |> echo hello > %o |> out\n",
+            "defineinstall test :\n  echo hello\nendinstall\n",
+            "BASE := one\n",
+            "include exports.tup\n",
+            "BASE := changed\n",
+            "EMPTY =\n",
+            "export EMPTY ?=ignored\n",
+            "OTHER := value\n",
+            "EXCLUDED := secret\n",
+            "not-automatic := hidden\n",
+        ),
+    )
+    .unwrap();
+    let mut parser = TupParser::try_new_from(&root, DirSearcher::new_at(&root)).unwrap();
+    let parsed = parser.parse(&file).unwrap();
+    let env = &parsed.exports;
+    assert_eq!(env["LATE"].as_deref(), Some("changed"));
+    assert_eq!(env["EARLY"].as_deref(), Some("one two words"));
+    assert_eq!(env["DEFAULT"].as_deref(), Some("fallback"));
+    assert_eq!(env["EMPTY"].as_deref(), Some(""));
+    assert_eq!(env["MISSING_TEST_NAME"].as_deref(), Some(""));
+    assert_eq!(env["EXCLUDED"], None);
+    assert!(!env.contains_key("not-automatic"));
+    assert_eq!(&parsed.install_tasks[0].env, env);
+    let rule = parsed.rules.get_rules()[0]
+        .get_env_list()
+        .get_key_value_pairs();
+    assert_eq!(rule["BASE"], "changed");
+    assert_eq!(rule["OTHER"], "value");
+    assert!(!rule.contains_key("EXCLUDED"));
+
+    fs::write(
+        &file,
+        "export\nA := a\nexport B C\nB := b\nC := c\nunexport\nunexport C\n",
+    )
+    .unwrap();
+    let parsed = parser.parse(&file).unwrap();
+    assert!(!parsed.exports.contains_key("A"));
+    assert_eq!(parsed.exports["B"].as_deref(), Some("b"));
+    assert_eq!(parsed.exports["C"], None);
+
+    fs::write(&file, "include helper.lua\n").unwrap();
+    fs::write(
+        root.join("helper.lua"),
+        "tup:export('FROM_LUA')\nFROM_LUA = 'lua value'\n",
+    )
+    .unwrap();
+    let parsed = parser.parse(&file).unwrap();
+    assert_eq!(parsed.exports["FROM_LUA"].as_deref(), Some("lua value"));
+
+    fs::write(&file, "INVALID := NAME=value\nexport $(INVALID)\n").unwrap();
+    assert!(parser.parse(&file).is_err());
+}
+
+#[test]
 fn shared_install_recipe_expands_macros_in_each_owner() {
     let root = std::env::temp_dir().join(format!("tuprs-install-{}", std::process::id()));
     fs::create_dir(&root).unwrap();

@@ -1427,6 +1427,11 @@ impl ResolvedLink {
     pub fn get_env_list(&self) -> &EnvList {
         &self.env
     }
+
+    pub(crate) fn set_env_list(&mut self, env: &EnvList) {
+        self.env.clone_from(env);
+    }
+
     /// Unique descriptor for rule formula
     pub fn get_rule_desc(&self) -> &RuleDescriptor {
         &self.rule_formula_desc
@@ -1563,6 +1568,10 @@ impl ResolvedTask {
     /// returns environment associated with this task
     pub fn get_env_list(&self) -> &EnvList {
         &self.env
+    }
+
+    pub(crate) fn set_env_list(&mut self, env: &EnvList) {
+        self.env.clone_from(env);
     }
 
     /// descriptor of the tupfile where this task is defined

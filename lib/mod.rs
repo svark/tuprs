@@ -160,6 +160,20 @@ fn test_parse() {
 }
 
 #[test]
+fn conditional_assignment_preserves_an_explicitly_empty_variable() {
+    use crate::parser::{parse_statements_until_eof, Span};
+    use crate::transform::testing::subst_statements;
+    use std::path::Path;
+
+    let source = b"SOURCES := \nSOURCES ?= fallback.cpp\nUNSET ?= default.cpp\n";
+    let statements = parse_statements_until_eof(Span::new(source)).unwrap();
+    let (_, vars) = subst_statements(Path::new("Tupfile"), statements).unwrap();
+    assert_eq!(vars.get("SOURCES").unwrap().join(" "), "");
+    assert_eq!(vars.get_func("SOURCES"), None);
+    assert_eq!(vars.get_func("UNSET").as_deref(), Some("default.cpp"));
+}
+
+#[test]
 fn eager_assignment_keeps_lazy_evaluation_local() {
     use crate::decode::DirSearcher;
     use crate::parser::{parse_statements_until_eof, Span};

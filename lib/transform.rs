@@ -42,7 +42,6 @@ use crate::RelativeDirEntry;
 use crate::{GlobPathDescriptor, TupPathDescriptor};
 use crossbeam_channel::Sender;
 use log::debug;
-use log::Level::Debug;
 use nom::AsBytes;
 use nonempty::{nonempty, NonEmpty};
 use parking_lot::{RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -234,8 +233,8 @@ pub(crate) struct ParseState {
     /// preload these dirs
     /// directories to search for sources (descriptor + db id)
     pub(crate) load_dirs: Vec<LoadDirEntry>,
-    /// current state of env variables to be passed to rules for execution
-    pub(crate) cur_env_desc: EnvList,
+    exports: Arc<BTreeMap<String, bool>>,
+    export_all: bool,
     imported_env: Arc<HashMap<String, String>>,
     parse_env_inputs: Arc<Mutex<BTreeMap<String, Option<u64>>>>,
     /// Cache of statements from previously read Tupfiles
@@ -344,12 +343,27 @@ impl ParseState {
         }
         let max_parallel = self.read_job_limit("TUP_MAX_PARALLEL", path_searcher)?;
         let job_memory_mib = self.read_job_limit("TUP_JOB_MEMORY_MIB", path_searcher)?;
+        let exports = self.exported_env(path_searcher);
+        let mut env = EnvList::default();
+        for (name, value) in &exports {
+            if let Some(value) = value {
+                let var = Env::from(name.clone(), value.clone());
+                env.add(self.path_buffers.add_env_var(var));
+            }
+        }
+        for task in &mut self.install_tasks {
+            task.env = exports.clone();
+        }
         let mut rules = Arc::unwrap_or_clone(self.resolved_rules);
         rules.globs_read.extend(self.grep_globs_read);
         rules.globs_read.sort();
         rules.globs_read.dedup();
         for rule in &mut rules.resolved_links {
             rule.set_tupfiles_read(&self.tup_files_read);
+            rule.set_env_list(&env);
+        }
+        for task in &mut rules.resolved_tasks {
+            task.set_env_list(&env);
         }
         Ok(ParsedTupfile {
             rules,
@@ -360,6 +374,7 @@ impl ParseState {
             tup_files_read: self.tup_files_read,
             shell_files_written: self.shell_files_written,
             env_inputs: self.parse_env_inputs.lock().unwrap().clone(),
+            exports,
             max_parallel,
             job_memory_mib,
         })
@@ -530,7 +545,9 @@ impl ParseState {
                 }
                 Arc::make_mut(&mut self.func_map).remove(v).map(|val| {
                     let evaluated_val = val.subst_pe(self, path_searcher);
-                    if self.task_mode.is_some() {
+                    if self.task_mode.is_some()
+                        || self.exports.get(v).copied().unwrap_or(self.export_all)
+                    {
                         // A recursive assignment can observe later changes to its inputs.
                         Arc::make_mut(&mut self.func_map).insert(v.to_owned(), val);
                     } else {
@@ -556,12 +573,44 @@ impl ParseState {
                 vec![Default::default()]
             })
     }
-    pub(crate) fn add_env(&mut self, p0: &EnvDescriptor) {
-        self.cur_env_desc.add(p0.clone())
+
+    pub(crate) fn set_export(&mut self, name: &str, export: bool) -> Result<(), Error> {
+        if name.is_empty() || name.contains(['=', '\0']) {
+            return Err(Error::UserError(
+                "Invalid environment variable name".into(),
+                self.get_current_tup_loc().clone(),
+            ));
+        }
+        Arc::make_mut(&mut self.exports).insert(name.to_owned(), export);
+        Ok(())
     }
 
-    pub(crate) fn get_envs(&self) -> HashMap<String, String> {
-        self.cur_env_desc.get_key_value_pairs()
+    fn exported_env(&mut self, searcher: &impl PathSearcher) -> ExportedEnv {
+        let mut names = self.exports.as_ref().clone();
+        if self.export_all {
+            for name in self
+                .expr_map
+                .keys()
+                .chain(self.func_map.keys())
+                .chain(self.conf_map.keys())
+            {
+                if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                    names.entry(name.clone()).or_insert(true);
+                }
+            }
+        }
+        let mut env = ExportedEnv::new();
+        for (name, export) in names {
+            let value = export.then(|| {
+                if self.has_assignment(&name) {
+                    self.extract_evaluated_var(&name, searcher).cat()
+                } else {
+                    self.read_parse_env(&name).unwrap_or_default()
+                }
+            });
+            env.insert(name, value);
+        }
+        env
     }
 
     pub(crate) fn move_new_vars_to_conf(&mut self, old_keys: &HashSet<String>) {
@@ -585,7 +634,11 @@ impl ParseState {
         value
     }
 
-    fn set_parse_command_env(&self, command: &mut std::process::Command) {
+    fn set_parse_command_env(
+        &mut self,
+        command: &mut std::process::Command,
+        searcher: &impl PathSearcher,
+    ) {
         // Tool startup needs these even if no product variables have been imported.
         #[cfg(windows)]
         let tools = ["PATH", "COMSPEC", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"];
@@ -598,6 +651,7 @@ impl ParseState {
             }
         }
         command.envs(self.imported_env.iter());
+        apply_exports(command, &self.exported_env(searcher));
     }
     fn unique_load_dirs(&self) -> impl Iterator<Item = &LoadDirEntry> {
         self.load_dirs.iter()
@@ -970,29 +1024,19 @@ impl ParseState {
         }
     }
 
-    pub(crate) fn conditional_assign(&mut self, v: &str, right: Vec<PathExpr>) {
-        if self.is_var_defined(v) {
-            if log::log_enabled!(Debug) {
-                debug!("skip empty assign of {:?} ?= {:?}", v, right);
-                if self.expr_map.contains_key(v) {
-                    debug!(
-                        "existing value:{:?}",
-                        self.expr_map.get(v).unwrap_or(&vec![])
-                    );
-                } else {
-                    debug!(
-                        "existing value:{:?}",
-                        self.func_map.get(v).unwrap_or(&vec![])
-                    );
-                }
-            }
-            return;
-        }
-        debug!("empty assignment of : {:?} ?= {:?}", v, right);
-        self.append_assign_lazy(v, right);
+    fn has_assignment(&self, name: &str) -> bool {
+        self.expr_map.contains_key(name)
+            || self.func_map.contains_key(name)
+            || self.conf_map.contains_key(name)
     }
 
-    //https://www.gnu.org/software/make/manual/make.html#Conditional-Syntax
+    ///https://www.gnu.org/software/make/manual/make.html#Conditional-Assignment
+    pub(crate) fn conditional_assign(&mut self, v: &str, right: Vec<PathExpr>) {
+        if !self.has_assignment(v) {
+            self.assign_lazy(v, right);
+        }
+    }
+
     pub(crate) fn is_var_defined(&self, v: &str) -> bool {
         self.expr_map.contains_key(v) && pe_value_is_non_empty(self.expr_map.get(v).unwrap())
             || self.func_map.contains_key(v) && self.func_map.get(v).unwrap().len() > 0
@@ -1080,10 +1124,10 @@ impl StatementsInFile {
                     .get_root_dir()
                     .join(tupdir.get_path_ref().as_path().as_os_str());
                 if cmd.get_args().len() != 0 {
-                    parse_state.set_parse_command_env(&mut cmd);
+                    parse_state.set_parse_command_env(&mut cmd, path_searcher);
                     cmd.current_dir(dir.as_path());
 
-                    debug!("running {:?} to fetch more rules", cmd);
+                    debug!("running {:?} to fetch more rules", cmd.get_program());
                     let output = cmd
                         .stdout(Stdio::piped())
                         .stderr(Stdio::piped())
@@ -2147,7 +2191,7 @@ impl DollarExprs {
                 // run sh -c over the args and process stdout
                 let mut cmd = shell(args.clone());
                 m.read_parse_env("SHELL");
-                m.set_parse_command_env(&mut cmd);
+                m.set_parse_command_env(&mut cmd, path_searcher);
                 let tracker = if *track_io {
                     path_searcher.start_shell_trace()
                         .map_err(|e| {
@@ -2700,6 +2744,7 @@ impl LocatedStatement {
                 left,
                 right,
                 assignment_type,
+                export,
             } => {
                 Self::subst_assign(
                     parse_state,
@@ -2708,6 +2753,9 @@ impl LocatedStatement {
                     right.clone(),
                     assignment_type,
                 );
+                if *export {
+                    parse_state.set_export(left.as_str(), true)?;
+                }
             }
 
             Statement::IfElseEndIf {
@@ -2750,12 +2798,15 @@ impl LocatedStatement {
             Statement::Preload(paths) => {
                 Self::add_load_dirs(parse_state, path_searcher, paths)?;
             }
-            Statement::Export(var) => {
-                let id =
-                    parse_state.with_path_buffers_do(|bo| bo.add_env_var(Env::new(var.clone())));
-                // we add this even if env var does not have a value yet.
-                // this is to make sure the tup file is reparsed when the env var is set.
-                parse_state.add_env(&id);
+            Statement::Export { names, export } => {
+                if names.iter().all(PathExpr::is_ws) {
+                    parse_state.export_all = *export;
+                } else {
+                    let names = names.subst_pe(parse_state, path_searcher).cat();
+                    for name in names.split_whitespace() {
+                        parse_state.set_export(name, *export)?;
+                    }
+                }
             }
             Statement::Import(var, default) => {
                 if let Some(value) = parse_state.read_parse_env(var).or_else(|| default.clone()) {
@@ -2821,7 +2872,7 @@ impl LocatedStatement {
                     predecessors: predecessors.clone(),
                     source: location.get_tupfile_desc().get_path_ref().to_string(),
                     line: location.get_line(),
-                    env: parse_state.get_envs().into_iter().collect(),
+                    env: Default::default(),
                     commands,
                 });
             }
@@ -2872,7 +2923,6 @@ impl LocatedStatement {
         while l.has_ref() {
             l = l.expand(parse_state)?; // expand all nested macro refs
         }
-        let env_desc = parse_state.cur_env_desc.clone();
         // Include VPATH entries in load dirs for rule resolution.
         parse_state.add_vpath_load_dirs(path_searcher)?;
         let load_dirs: Vec<PathDescriptor> = parse_state
@@ -2887,7 +2937,7 @@ impl LocatedStatement {
         l.target = l.target.subst_pe(parse_state, path_searcher);
         l.rule_formula = l.rule_formula.subst_pe(parse_state, path_searcher);
         l.pos = parse_state.get_include_trail();
-        let statement = LocatedStatement::new(Statement::Rule(l, env_desc, load_dirs), loc);
+        let statement = LocatedStatement::new(Statement::Rule(l, EnvList::default(), load_dirs), loc);
         if !parse_state.is_in_expression() {
             Arc::make_mut(&mut parse_state.pending_rules).push(statement.clone());
         }
@@ -2920,7 +2970,7 @@ impl LocatedStatement {
             Vec::new(),
             rule_ref,
             search_dirs.clone(),
-            parse_state.cur_env_desc.clone(),
+            EnvList::default(),
         );
         if let Some(mode) = parse_state.task_mode {
             if parse_state.requested_tasks.contains(&name) {
@@ -3468,8 +3518,8 @@ pub struct InstallTask {
     pub predecessors: Vec<String>,
     /// Independent shell invocations in source order.
     pub commands: Vec<InstallCommand>,
-    /// Exported environment at the definition.
-    pub env: std::collections::BTreeMap<String, String>,
+    /// Final exports of the owning Tupfile.
+    pub env: ExportedEnv,
 }
 
 impl std::fmt::Debug for InstallTask {
@@ -3479,6 +3529,20 @@ impl std::fmt::Debug for InstallTask {
             .field("source", &self.source)
             .field("line", &self.line)
             .finish_non_exhaustive()
+    }
+}
+
+/// Environment overrides for child processes. None removes an inherited variable.
+pub type ExportedEnv = BTreeMap<String, Option<String>>;
+
+/// Apply Tupfile exports without changing the parent process.
+pub fn apply_exports(command: &mut std::process::Command, exports: &ExportedEnv) {
+    for (name, value) in exports {
+        if let Some(value) = value {
+            command.env(name, value);
+        } else {
+            command.env_remove(name);
+        }
     }
 }
 
@@ -3497,6 +3561,8 @@ pub struct ParsedTupfile {
     shell_files_written: Vec<PathDescriptor>,
     /// Environment fingerprints observed while evaluating this Tupfile.
     pub env_inputs: BTreeMap<String, Option<u64>>,
+    /// Final environment overrides for all commands owned by this Tupfile.
+    pub exports: ExportedEnv,
     /// Maximum number of jobs from this Tupfile that may run at once.
     pub max_parallel: Option<std::num::NonZeroU32>,
     /// Estimated memory in MiB for each job emitted by this Tupfile.
@@ -3998,11 +4064,10 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
             // pretend we are reading a regular tupfile, and copy over the variables to conf vars
             let searcher = self.get_path_searcher();
             for located_statement in located_statements.into_iter() {
-                if let Statement::AssignExpr { .. } = located_statement.get_statement() {
-                    located_statement.subst(parse_state, searcher.deref())?;
-                } else if let Statement::Import(_, _) = located_statement.get_statement() {
-                    // import the environment variable `e` into the tupfile as `e` with the value `v` if environment variable `e` is not set.
-                    // this is not used as  env var but as a variable .
+                if matches!(
+                    located_statement.get_statement(),
+                    Statement::AssignExpr { .. } | Statement::Import(_, _) | Statement::Export { .. }
+                ) {
                     located_statement.subst(parse_state, searcher.deref())?;
                 }
             }
