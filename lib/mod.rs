@@ -160,6 +160,46 @@ fn test_parse() {
 }
 
 #[test]
+fn tup_root_abs_stays_fixed_across_includes() {
+    use crate::buffers::{BufferObjects, PathBuffers};
+    use crate::statements::Cat;
+    use crate::transform::ParseState;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    let root = std::env::current_dir().unwrap().join("workspace with spaces");
+    let buffers = Arc::new(BufferObjects::new(&root));
+    let file = buffers.add_tup(Path::new("hwdesktop/module/Tupfile"));
+    let rules = buffers.add_tup(Path::new("TupRules.tup"));
+    let mut state = ParseState::new(&Default::default(), file, Default::default(), buffers);
+    let expected = root.to_string_lossy();
+    assert_eq!(state.expr_map["TUP_ROOT_ABS"].cat(), expected);
+    assert!(state.push_tup(&rules).unwrap());
+    assert_eq!(state.expr_map["TUP_ROOT_ABS"].cat(), expected);
+    state.pop_tup().unwrap();
+    assert_eq!(state.expr_map["TUP_ROOT_ABS"].cat(), expected);
+}
+
+#[test]
+fn tup_root_abs_expands_in_a_make_assignment() {
+    use crate::decode::DirSearcher;
+    use crate::parser::{parse_statements_until_eof, Span};
+    use crate::statements::Cat;
+    use crate::transform::ParseState;
+
+    let root = std::env::current_dir().unwrap();
+    let mut state = ParseState::new_at(root.join("Tupfile"));
+    let source = b"HW_ROOTDIR := $(TUP_ROOT_ABS)/hwdesktop\n";
+    let statements = parse_statements_until_eof(Span::new(source)).unwrap();
+    let statements = state.to_statements_in_file(statements);
+    statements.subst(&mut state, &DirSearcher::new()).unwrap();
+    assert_eq!(
+        state.expr_map["HW_ROOTDIR"].cat(),
+        format!("{}/hwdesktop", root.display())
+    );
+}
+
+#[test]
 fn conditional_assignment_preserves_an_explicitly_empty_variable() {
     use crate::parser::{parse_statements_until_eof, Span};
     use crate::transform::testing::subst_statements;

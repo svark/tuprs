@@ -436,6 +436,11 @@ impl ParseState {
             "TUP_DOT".to_owned(),
             vec![MatchingPath::new(dir.clone(), dir.clone()).into()],
         );
+        let root  = bo.get_root_dir().to_string_lossy();
+        def_vars.insert(
+            "TUP_ROOT_ABS".to_owned(),
+            vec![PathExpr::Literal(root.into()).into()],
+        );
         let mut tup_files_read = Vec::new();
         tup_files_read.push(cur_file_desc.clone());
         let tupconfig = PathDescriptor::default();
@@ -808,6 +813,11 @@ impl ParseState {
             )
             .into()],
         );
+
+        // for rarest of rare cases
+        let root = pbuffers.get_root_dir();
+        def_vars.insert("TUP_ROOT_ABS".to_owned(), vec![PathExpr::Literal(root.to_string_lossy().into())
+        .into()]);
 
         let include_path_stack = nonempty![TupLoc::new(&cur_file_desc, &Loc::default())];
         ParseState {
