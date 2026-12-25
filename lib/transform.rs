@@ -177,6 +177,12 @@ impl StatementsToResolve {
     pub fn get_cur_file_desc(&self) -> &TupPathDescriptor {
         &self.parse_state.get_cur_file_desc()
     }
+    /// Retain expanded definitions for a build that explicitly selects tasks.
+    pub fn collect_task_recipes(&mut self, names: &[String]) {
+        self.parse_state.task_mode = Some(TaskRecipeMode::Expanded);
+        self.parse_state.requested_tasks = Arc::from(names);
+        self.parse_state.follow_task_references = true;
+    }
     /// Get parse state after tupfile parsing.
     pub fn fetch_var(&self, var: &String) -> Option<String> {
         self.parse_state.expr_map.get(var).map(|x| x.cat())
@@ -258,6 +264,7 @@ pub(crate) struct ParseState {
     pub(crate) output_holder: OutputHolder,
     task_mode: Option<TaskRecipeMode>,
     requested_tasks: Arc<[String]>,
+    follow_task_references: bool,
     pending_task_recipes: Vec<PendingTaskRecipe>,
     task_definitions: Vec<(String, TaskInstance)>,
     defer_recipe_wildcards: bool,
@@ -326,6 +333,26 @@ impl ParseState {
 
     fn finish(mut self, path_searcher: &impl PathSearcher) -> Result<ParsedTupfile, Error> {
         self.resolve_pending_rules(path_searcher)?;
+        // References may point forward. Find the complete selection before
+        // expanding any bodies, so unrelated recipes cannot run substitutions.
+        if self.follow_task_references {
+            let mut deps = HashMap::<&str, Vec<&str>>::new();
+            for pending in &self.pending_task_recipes {
+                deps.entry(&pending.name)
+                    .or_default()
+                    .extend(pending.task.task_prerequisites());
+            }
+            let mut selected = HashSet::new();
+            let mut todo = self.requested_tasks.to_vec();
+            while let Some(name) = todo.pop() {
+                if let Some(inputs) = deps.remove(name.as_str()) {
+                    todo.extend(inputs.into_iter().map(str::to_owned));
+                    selected.insert(name);
+                }
+            }
+            self.pending_task_recipes
+                .retain(|pending| selected.contains(&pending.name));
+        }
         for PendingTaskRecipe {
             name,
             mut task,
@@ -3018,7 +3045,7 @@ impl LocatedStatement {
             EnvList::default(),
         );
         if let Some(mode) = parse_state.task_mode {
-            if parse_state.requested_tasks.contains(&name) {
+            if parse_state.follow_task_references || parse_state.requested_tasks.contains(&name) {
                 if raw {
                     task.raw_recipe = t.raw_recipe.clone();
                     parse_state.task_definitions.push((name, task.clone()));
@@ -3615,6 +3642,11 @@ pub struct ParsedTupfile {
 }
 
 impl ParsedTupfile {
+    /// Active definitions in source order, including those from included files.
+    pub fn task_recipes(&self) -> &[(String, TaskInstance)] {
+        &self.task_definitions
+    }
+
     /// Active definitions for a task across the parsed Tupfile and its includes, in parse order.
     pub fn task_definitions<'a>(&'a self, name: &'a str) -> impl Iterator<Item = &'a TaskInstance> {
         self.task_definitions

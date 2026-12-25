@@ -284,15 +284,25 @@ impl TaskInstance {
             env,
         }
     }
-    /// Returns the name of the task in the format dir/&task:name
+    /// Returns the name of the task relative to the workspace root.
     pub fn get_target(&self) -> &str {
         self.name.as_str()
     }
 
-    /// dependents of the task
-    #[allow(dead_code)]
-    pub(crate) fn get_deps(&self) -> &Vec<PathExpr> {
-        &self.deps
+    /// Names of prerequisite tasks in declaration order.
+    pub fn task_prerequisites(&self) -> impl Iterator<Item = &str> {
+        self.deps.iter().filter_map(|part| match part {
+            PathExpr::TaskRef(name) => Some(name.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Non-task inputs after variable expansion.
+    pub fn file_prerequisites(&self) -> impl Iterator<Item = String> + '_ {
+        self.deps
+            .split(|p| p.is_ws() || matches!(p, PathExpr::TaskRef(_)))
+            .filter(|parts| !parts.is_empty())
+            .map(|parts| parts.cat())
     }
 
     /// Source body before recipe substitution, when requested.
