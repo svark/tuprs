@@ -20,13 +20,13 @@ extern crate tupcompat;
 extern crate tuppaths;
 extern crate walkdir;
 
-use log::warn;
 pub use buffers::EnvDescriptor;
 pub use buffers::GeneratedFiles;
 pub use buffers::RuleDescriptor;
 pub use buffers::RuleRefDescriptor;
 pub use buffers::TaskDescriptor;
 pub use decode::ResolvedLink;
+use log::warn;
 pub use transform::locate_file;
 pub use transform::ParsedTupfile;
 pub use transform::ReadWriteBufferObjects;
@@ -167,7 +167,9 @@ fn tup_root_abs_stays_fixed_across_includes() {
     use std::path::Path;
     use std::sync::Arc;
 
-    let root = std::env::current_dir().unwrap().join("workspace with spaces");
+    let root = std::env::current_dir()
+        .unwrap()
+        .join("workspace with spaces");
     let buffers = Arc::new(BufferObjects::new(&root));
     let file = buffers.add_tup(Path::new("hwdesktop/module/Tupfile"));
     let rules = buffers.add_tup(Path::new("TupRules.tup"));

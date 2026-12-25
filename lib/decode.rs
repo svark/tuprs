@@ -1,6 +1,5 @@
 //! This module handles decoding and de-globbing of rules
 
-use std::io::Write;
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::BTreeSet;
@@ -10,6 +9,7 @@ use std::fmt::{Display, Formatter};
 use std::format;
 use std::fs::File;
 use std::hash::Hash;
+use std::io::Write;
 use std::io::{BufRead, BufReader, BufWriter};
 use std::path::{Path, PathBuf};
 
@@ -26,6 +26,7 @@ use crate::decode::Index::All;
 use crate::errors::{Error as Err, Error, WrapErr};
 use crate::parser::reparse_literal_as_input;
 use crate::ruleio::{FormatReplacements, InputsAsPaths, OutputsAsPaths};
+use crate::statements::PathExpr::Literal;
 use crate::statements::*;
 use crate::transform::{tup_pattern_regex, ResolvedRules, TupParser};
 use crate::ReadWriteBufferObjects;
@@ -35,7 +36,6 @@ use nonempty::nonempty;
 use std::sync::OnceLock;
 use tuppaths::paths::SelOptions::Either;
 use tuppaths::paths::{GlobPath, MatchingPath, NormalPath, SelOptions};
-use crate::statements::PathExpr::Literal;
 
 static PERC_INP_REGEX: OnceLock<Regex> = OnceLock::new();
 static PERC_BIN_REGEX: OnceLock<Regex> = OnceLock::new();
@@ -165,7 +165,6 @@ pub trait PathSearcher: PathDiscovery {
     /// Check if a path is a file
     /// Returns (is_file, token)
     fn is_file(&self, pd: &PathDescriptor) -> (bool, i64);
-
 }
 
 /// `RuleFormulaInstance` stores both rule formula and its whereabouts(`TupLoc`) in a Tupfile
@@ -2133,18 +2132,13 @@ impl LocatedStatement {
         globs_read.dedup();
 
         Ok((
-            ResolvedRules::from(
-                deglobbed,
-                tasks,
-                tup_desc.clone(),
-                globs_read,
-            ),
+            ResolvedRules::from(deglobbed, tasks, tup_desc.clone(), globs_read),
             output,
         ))
     }
 }
 
-fn combine_into_rule_inp(input_fragment: &[PathExpr], reparsed_input_frag: &mut Vec<PathExpr> ) {
+fn combine_into_rule_inp(input_fragment: &[PathExpr], reparsed_input_frag: &mut Vec<PathExpr>) {
     if input_fragment.is_empty() {
         return;
     }
@@ -2164,14 +2158,14 @@ fn combine_into_rule_inp(input_fragment: &[PathExpr], reparsed_input_frag: &mut 
             }
         }
         if let Ok(str) = String::from_utf8(s) {
-            let o = reparse_literal_as_input(str.as_str()).unwrap_or_else(|_| input_fragment.to_vec());
+            let o =
+                reparse_literal_as_input(str.as_str()).unwrap_or_else(|_| input_fragment.to_vec());
             reparsed_input_frag.extend(o);
         } else {
             reparsed_input_frag.extend_from_slice(input_fragment);
         }
     }
     reparsed_input_frag.push(PathExpr::Sp1);
-
 }
 
 impl ResolvePaths for StatementsInFile {

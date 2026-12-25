@@ -4,11 +4,11 @@ extern crate tupparser;
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use env_logger;
+    use std::path::PathBuf;
 
     use tupparser::decode::parse_dir;
-    use tupparser::statements::{LocatedStatement};
+    use tupparser::statements::LocatedStatement;
     use tupparser::writer::convert_to_str;
 
     #[test]
@@ -137,5 +137,4 @@ mod tests {
         insta::assert_snapshot!(v2.get("CXX_FLAGS").unwrap().join(" "));
         insta::assert_json_snapshot!(v2.get("GRPS").unwrap().join(" "));
     }
-
 }

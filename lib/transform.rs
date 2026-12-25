@@ -436,7 +436,7 @@ impl ParseState {
             "TUP_DOT".to_owned(),
             vec![MatchingPath::new(dir.clone(), dir.clone()).into()],
         );
-        let root  = bo.get_root_dir().to_string_lossy();
+        let root = bo.get_root_dir().to_string_lossy();
         def_vars.insert(
             "TUP_ROOT_ABS".to_owned(),
             vec![PathExpr::Literal(root.into()).into()],
@@ -599,7 +599,8 @@ impl ParseState {
                 .chain(self.func_map.keys())
                 .chain(self.conf_map.keys())
             {
-                if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_') {
+                if !name.is_empty() && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                {
                     names.entry(name.clone()).or_insert(true);
                 }
             }
@@ -632,10 +633,10 @@ impl ParseState {
     }
     fn read_parse_env(&self, key: &str) -> Option<String> {
         let value = std::env::var(key).ok();
-        self.parse_env_inputs.lock().unwrap().insert(
-            key.to_owned(),
-            parse_env_signature(value.as_deref()),
-        );
+        self.parse_env_inputs
+            .lock()
+            .unwrap()
+            .insert(key.to_owned(), parse_env_signature(value.as_deref()));
         value
     }
 
@@ -646,7 +647,15 @@ impl ParseState {
     ) {
         // Tool startup needs these even if no product variables have been imported.
         #[cfg(windows)]
-        let tools = ["PATH", "COMSPEC", "PATHEXT", "SYSTEMROOT", "WINDIR", "TEMP", "TMP"];
+        let tools = [
+            "PATH",
+            "COMSPEC",
+            "PATHEXT",
+            "SYSTEMROOT",
+            "WINDIR",
+            "TEMP",
+            "TMP",
+        ];
         #[cfg(not(windows))]
         let tools = ["PATH", "TMPDIR"];
         command.env_clear();
@@ -739,8 +748,7 @@ impl ParseState {
     }
 
     pub(crate) fn replace_tup_cwd(&mut self, dir: MatchingPath) {
-        Arc::make_mut(&mut self.expr_map)
-            .insert("TUP_CWD".to_string(), vec![dir.into()]);
+        Arc::make_mut(&mut self.expr_map).insert("TUP_CWD".to_string(), vec![dir.into()]);
     }
 
     pub(crate) fn replace_tup_root(&mut self, dir: PathDescriptor) {
@@ -816,8 +824,10 @@ impl ParseState {
 
         // for rarest of rare cases
         let root = pbuffers.get_root_dir();
-        def_vars.insert("TUP_ROOT_ABS".to_owned(), vec![PathExpr::Literal(root.to_string_lossy().into())
-        .into()]);
+        def_vars.insert(
+            "TUP_ROOT_ABS".to_owned(),
+            vec![PathExpr::Literal(root.to_string_lossy().into()).into()],
+        );
 
         let include_path_stack = nonempty![TupLoc::new(&cur_file_desc, &Loc::default())];
         ParseState {
@@ -939,8 +949,11 @@ impl ParseState {
             .collect();
         subst_right_pe.cleanup();
         // Keep dependency information discovered while evaluating this assignment.
-        self.tup_files_read
-            .extend(ps.tup_files_read.into_iter().skip(self.tup_files_read.len()));
+        self.tup_files_read.extend(
+            ps.tup_files_read
+                .into_iter()
+                .skip(self.tup_files_read.len()),
+        );
         self.grep_globs_read.extend(
             ps.grep_globs_read
                 .into_iter()
@@ -1685,7 +1698,7 @@ impl DollarExprs {
                 let _tempfile =
                     TempFile::new(body_str.as_bytes(), path_searcher.get_root(), &dump_file_pd);
 
-                    let is_in_expression = m.is_in_expression();
+                let is_in_expression = m.is_in_expression();
                 m.switch_tupfile_and_process(&dump_file_pd, |ps| -> Result<Vec<PathExpr>, Error> {
                     let stmts = parse_statements_until_eof(Span::new(body_str.as_bytes()))
                         .expect("failed to parse body of for-each");
@@ -1695,7 +1708,8 @@ impl DollarExprs {
                     let stmts_in_file = ps.to_statements_in_file(stmts);
 
                     let f = |s: String| {
-                        let oldval = Arc::make_mut(&mut ps.expr_map).insert(var.clone(), vec![s.clone().into()]);
+                        let oldval = Arc::make_mut(&mut ps.expr_map)
+                            .insert(var.clone(), vec![s.clone().into()]);
 
                         let mut vs = DollarExprs::subst_as_statements(
                             ps,
@@ -2203,7 +2217,8 @@ impl DollarExprs {
                 m.read_parse_env("SHELL");
                 m.set_parse_command_env(&mut cmd, path_searcher);
                 let tracker = if *track_io {
-                    path_searcher.start_shell_trace()
+                    path_searcher
+                        .start_shell_trace()
                         .map_err(|e| {
                             log::error!("{}: unable to trace shell file accesses: {}", loc, e)
                         })
@@ -2217,20 +2232,20 @@ impl DollarExprs {
                         .stderr(Stdio::piped())
                         .spawn()
                         .and_then(|mut ch| {
-                        child_id = Some(ch.id());
-                        if let Some(mut stdin) = ch.stdin.take() {
-                            stdin.write_all(args.as_bytes())?;
-                        }
-                        Ok(ch)
-                    })
+                            child_id = Some(ch.id());
+                            if let Some(mut stdin) = ch.stdin.take() {
+                                stdin.write_all(args.as_bytes())?;
+                            }
+                            Ok(ch)
+                        })
                 } else {
                     cmd.stdout(Stdio::piped())
                         .stderr(Stdio::piped())
                         .spawn()
                         .map(|ch| {
-                        child_id = Some(ch.id());
-                        ch
-                    })
+                            child_id = Some(ch.id());
+                            ch
+                        })
                 } {
                     Ok(ch) => match ch.wait_with_output() {
                         Ok(output) => {
@@ -2264,7 +2279,8 @@ impl DollarExprs {
                     }
                 };
                 if let Some(tracker) = tracker {
-                    let io = tracker.finish(child_id, m.path_buffers.get_root_dir())
+                    let io = tracker
+                        .finish(child_id, m.path_buffers.get_root_dir())
                         .unwrap_or_else(|e| {
                             log::error!("{}: incomplete shell file access trace: {}", loc, e);
                             tupetw::FileAccesses::default()
@@ -2292,7 +2308,10 @@ impl DollarExprs {
                 let pattern = pattern.subst_pe(m, path_searcher).cat();
                 let glob_pattern = glob_pattern.subst_pe(m, path_searcher).cat();
                 let tup_dir = m.get_tup_base_dir();
-                let Ok(path) = m.path_buffers.add_path_from(&tup_dir, glob_pattern.as_str()) else {
+                let Ok(path) = m
+                    .path_buffers
+                    .add_path_from(&tup_dir, glob_pattern.as_str())
+                else {
                     log::warn!("Invalid grep-files glob {glob_pattern:?}");
                     return Vec::new();
                 };
@@ -2684,7 +2703,8 @@ impl ExpandMacro for Link {
                     if let Some(explink) = m.rule_map.get(name.as_str()) {
                         source += explink.source.clone();
                         target += explink.target.clone();
-                        if let Some(mut expanded) = explink.rule_formula.get_description().cloned() {
+                        if let Some(mut expanded) = explink.rule_formula.get_description().cloned()
+                        {
                             for flag in [crate::OUTPUT_PRESENCE_FLAG, crate::INSTALL_FLAG] {
                                 if desc.as_ref().is_some_and(|d| d.flags.contains(flag))
                                     && !expanded.flags.contains(flag)
@@ -2844,10 +2864,17 @@ impl LocatedStatement {
             Statement::EvalBlock(body) => {
                 return self.subst_eval_block(parse_state, path_searcher, body);
             }
-            Statement::Install { name, predecessors, lines } => {
+            Statement::Install {
+                name,
+                predecessors,
+                lines,
+            } => {
                 let location = parse_state.get_current_tup_loc().clone();
                 if parse_state.install_tasks.iter().any(|t| t.name == *name) {
-                    return Err(Error::UserError(format!("Duplicate defineinstall {name}"), location));
+                    return Err(Error::UserError(
+                        format!("Duplicate defineinstall {name}"),
+                        location,
+                    ));
                 }
                 let mut commands = Vec::new();
                 for (line, parts) in lines {
@@ -2862,17 +2889,24 @@ impl LocatedStatement {
                             match text.as_bytes().first() {
                                 Some(b'@') => quiet = true,
                                 Some(b'-') => ignore_error = true,
-                                Some(b'+') => return Err(Error::UserError(
-                                    format!("Unsupported '+' modifier in {name} at line {line}"),
-                                    location,
-                                )),
+                                Some(b'+') => {
+                                    return Err(Error::UserError(
+                                        format!(
+                                            "Unsupported '+' modifier in {name} at line {line}"
+                                        ),
+                                        location,
+                                    ))
+                                }
                                 _ => break,
                             }
                             text = text[1..].trim_start();
                         }
                         if !text.is_empty() {
                             commands.push(InstallCommand {
-                                line: *line, text: text.to_owned(), quiet, ignore_error,
+                                line: *line,
+                                text: text.to_owned(),
+                                quiet,
+                                ignore_error,
                             });
                         }
                     }
@@ -2947,7 +2981,8 @@ impl LocatedStatement {
         l.target = l.target.subst_pe(parse_state, path_searcher);
         l.rule_formula = l.rule_formula.subst_pe(parse_state, path_searcher);
         l.pos = parse_state.get_include_trail();
-        let statement = LocatedStatement::new(Statement::Rule(l, EnvList::default(), load_dirs), loc);
+        let statement =
+            LocatedStatement::new(Statement::Rule(l, EnvList::default(), load_dirs), loc);
         if !parse_state.is_in_expression() {
             Arc::make_mut(&mut parse_state.pending_rules).push(statement.clone());
         }
@@ -4076,7 +4111,9 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
             for located_statement in located_statements.into_iter() {
                 if matches!(
                     located_statement.get_statement(),
-                    Statement::AssignExpr { .. } | Statement::Import(_, _) | Statement::Export { .. }
+                    Statement::AssignExpr { .. }
+                        | Statement::Import(_, _)
+                        | Statement::Export { .. }
                 ) {
                     located_statement.subst(parse_state, searcher.deref())?;
                 }
@@ -4108,10 +4145,7 @@ impl<Q: PathSearcher + Sized + Send> TupParser<Q> {
     /// Parse a Tupfile or Tupfile.lua into rules, outputs, and parse-time dependencies.
     /// The returned [ParsedTupfile] owns metadata moved from the parsing state.
     /// Paths and rules are referenced by descriptors in the parser's shared buffers.
-    pub fn parse<P: AsRef<Path>>(
-        &mut self,
-        tup_file_path: P,
-    ) -> Result<ParsedTupfile, Error> {
+    pub fn parse<P: AsRef<Path>>(&mut self, tup_file_path: P) -> Result<ParsedTupfile, Error> {
         self.parse_inner(tup_file_path.as_ref(), None)
     }
 

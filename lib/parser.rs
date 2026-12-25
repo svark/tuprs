@@ -417,7 +417,9 @@ fn test_pathexpr_ref(i: Span) -> bool {
 fn parse_pathexprbasic(i: Span) -> IResult<Span, PathExpr> {
     let (s, r) = peek(take(2_usize)).parse(i)?;
     match r.as_bytes() {
-        b"$$" => tag("$$").map(|_| PathExpr::Literal("$$".to_owned())).parse(s),
+        b"$$" => tag("$$")
+            .map(|_| PathExpr::Literal("$$".to_owned()))
+            .parse(s),
         b"$(" => parse_pathexpr_dollar(s),
         b"@(" => parse_pathexpr_at(s),
         b"${" => parse_pathexpr_dollar_curl(s),
@@ -551,11 +553,7 @@ fn parse_pathexpr_filter_out(i: Span) -> IResult<Span, PathExpr> {
 /// Parse a shell expansion, with optional file-access tracking.
 fn parse_pathexpr_shell(i: Span) -> IResult<Span, PathExpr> {
     let (s, _) = tag("$(shell").parse(i)?;
-    let (s, trace_io) = cut(alt((
-        value(false, tag("-noio")),
-        value(true, tag("-io")),
-    )))
-    .parse(s)?;
+    let (s, trace_io) = cut(alt((value(false, tag("-noio")), value(true, tag("-io"))))).parse(s)?;
     let (s, _) = parse_ws(s)?;
     let (s, (cmd, _)) = parse_pelist_till_delim_with_ws(s, ")", &BRKTOKSQ)?;
     let (s, _) = opt(parse_ws).parse(s)?;
@@ -1162,7 +1160,9 @@ fn parse_ignored_comment(i: Span) -> IResult<Span, ()> {
 
 fn valid_install_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
-        && name.bytes().all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || b"_.-".contains(&c))
 }
 
 fn parse_install(i: Span) -> IResult<Span, LocatedStatement> {
@@ -1173,13 +1173,15 @@ fn parse_install(i: Span) -> IResult<Span, LocatedStatement> {
     let (name, deps) = header.split_once(':').unwrap_or((header, ""));
     let name = name.trim_end();
     let predecessors: Vec<_> = deps.split_ascii_whitespace().map(str::to_owned).collect();
-    if !valid_install_name(name) || predecessors.iter().any(|dep| {
-        let id = match dep.split_once("::") {
-            Some((dir, id)) if !dir.is_empty() && !dir.contains(':') => id,
-            _ => dep,
-        };
-        !valid_install_name(id)
-    }) {
+    if !valid_install_name(name)
+        || predecessors.iter().any(|dep| {
+            let id = match dep.split_once("::") {
+                Some((dir, id)) if !dir.is_empty() && !dir.contains(':') => id,
+                _ => dep,
+            };
+            !valid_install_name(id)
+        })
+    {
         return Err(Err::Failure(error_position!(i, ErrorKind::Verify)));
     }
     let mut lines = Vec::new();
@@ -1212,7 +1214,11 @@ fn parse_install(i: Span) -> IResult<Span, LocatedStatement> {
         lines.push((line, parts));
         s = next;
     }
-    let statement = Statement::Install { name: name.to_owned(), predecessors, lines };
+    let statement = Statement::Install {
+        name: name.to_owned(),
+        predecessors,
+        lines,
+    };
     Ok((s, (statement, span(i, i.offset(&s))).into()))
 }
 
@@ -1280,7 +1286,11 @@ fn parse_assignment_expr<'a>(
     let mut op = std::str::from_utf8(op.fragment()).unwrap();
     // '+' and '?' are also identifier characters in assignments without spaces.
     if space.is_none() && op == "=" && left.name.ends_with(['+', '?']) {
-        op = if left.name.pop() == Some('+') { "+=" } else { "?=" };
+        op = if left.name.pop() == Some('+') {
+            "+="
+        } else {
+            "?="
+        };
     }
     log::debug!("parsing assignment expression with lhs {:?}", left.name);
     log::debug!("op:{op}");
@@ -1364,7 +1374,9 @@ fn parse_define_rule_block(i: Span, for_each: bool) -> IResult<Span, LocatedStat
     .parse(s)?;
 
     // Cleanup and join body lines with NL separators, flattening into single Vec<PathExpr>
-    body_lines.iter_mut().for_each(|x| {x.cleanup();});
+    body_lines.iter_mut().for_each(|x| {
+        x.cleanup();
+    });
     let mut formula: Vec<PathExpr> = Vec::new();
     let mut first = true;
     for mut line in body_lines.into_iter() {
@@ -1425,7 +1437,9 @@ fn parse_pathexpr_define(i: Span) -> IResult<Span, LocatedStatement> {
     )
     .parse(s)?;
 
-    body.iter_mut().for_each(|x| {x.cleanup();});
+    body.iter_mut().for_each(|x| {
+        x.cleanup();
+    });
     log::debug!("with body: {:?}", body);
     let body: Vec<_> = body
         .drain(..)
@@ -1622,14 +1636,20 @@ fn parse_max_parallel_rule(i: Span) -> IResult<Span, LocatedStatement> {
                     .and_then(|n| n.parse::<NonZeroU32>().ok())
                     .ok_or(())
             }),
-            (space0, opt(preceded(tag("#"), not_line_ending)), line_ending),
+            (
+                space0,
+                opt(preceded(tag("#"), not_line_ending)),
+                line_ending,
+            ),
         ),
-    )).parse(s)?;
+    ))
+    .parse(s)?;
     let (s, _) = space0(s)?;
     let (s, mut statement) = cut(context(
         ".MAXPARALLEL must be followed by a rule",
         alt((parse_rule, parse_define_foreach_rule, parse_define_rule)),
-    )).parse(s)?;
+    ))
+    .parse(s)?;
     if let Statement::Rule(link, ..) = &mut statement.statement {
         link.max_parallel = Some(limit);
     }
@@ -2190,7 +2210,10 @@ pub(crate) fn parse_tupfile<P: AsRef<Path>>(
 }
 
 /// locate TupRules.tup\[.lua\] walking up the directory tree
-pub(crate) fn locate_tuprules_from(root: &Path, cur_tupfile: PathDescriptor) -> Vec<PathDescriptor> {
+pub(crate) fn locate_tuprules_from(
+    root: &Path,
+    cur_tupfile: PathDescriptor,
+) -> Vec<PathDescriptor> {
     let mut v = VecDeque::new();
 
     log::debug!("locating tuprules for {:?}", cur_tupfile.as_ref());

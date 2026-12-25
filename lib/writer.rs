@@ -445,7 +445,11 @@ pub(crate) fn write_statement<W: Write>(
             }
             write!(writer, "endef\n")
         }
-        Statement::Install { name, predecessors, lines } => {
+        Statement::Install {
+            name,
+            predecessors,
+            lines,
+        } => {
             write!(writer, "defineinstall {name}")?;
             if !predecessors.is_empty() {
                 write!(writer, " : {}", predecessors.join(" "))?;

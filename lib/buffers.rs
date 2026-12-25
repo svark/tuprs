@@ -16,7 +16,10 @@ use std::ops::Deref;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tinyset::Fits64;
-use tuppaths::descs::{BinDescriptor, BinPathEntry, Descriptor, DirEntry, GlobPathDescriptor, GroupPathDescriptor, GroupPathEntry, PathDescriptor, RelativeDirEntry, RelativePath, TupPathDescriptor};
+use tuppaths::descs::{
+    BinDescriptor, BinPathEntry, Descriptor, DirEntry, GlobPathDescriptor, GroupPathDescriptor,
+    GroupPathEntry, PathDescriptor, RelativeDirEntry, RelativePath, TupPathDescriptor,
+};
 use tuppaths::glob;
 use tuppaths::glob::{GlobBuilder, GlobMatcher};
 use tuppaths::intern::Intern;

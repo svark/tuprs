@@ -755,7 +755,7 @@ pub(crate) struct CondThenStatements {
 }
 
 impl CleanupPaths for CondThenStatements {
-    fn cleanup(&mut self) -> &mut Self{
+    fn cleanup(&mut self) -> &mut Self {
         self.cond.cleanup();
         self.cond.cleanup();
         self.then_statements.cleanup();
@@ -856,7 +856,10 @@ pub(crate) enum Statement {
     Rule(Link, EnvList, Vec<PathDescriptor>),
     Message(Vec<PathExpr>, Level),
     MacroRule(String, Link), /* !macro = [inputs] | [order-only inputs] |> command |> [outputs] */
-    Export { names: Vec<PathExpr>, export: bool },
+    Export {
+        names: Vec<PathExpr>,
+        export: bool,
+    },
     Import(String, Option<String>),
     Preload(Vec<PathExpr>),
     //SearchDir(Vec<PathExpr>, Vec<PathExpr>),
@@ -907,7 +910,7 @@ impl CleanupPaths for Vec<PathExpr> {
                     | (PathExpr::NL, PathExpr::Sp1)
                     | (PathExpr::Sp1, PathExpr::NL)
                     | (PathExpr::Sp1, PathExpr::Sp1)
-                | (PathExpr::DeGlob(_), PathExpr::Literal(_))
+                    | (PathExpr::DeGlob(_), PathExpr::Literal(_))
             )
         });
 
@@ -992,7 +995,7 @@ mod cleanup_tests {
 
     #[test]
     fn cleanup_merges_tokens_and_preserves_quoting() {
-        use PathExpr::{Literal, NL, Quoted, Sp1};
+        use PathExpr::{Literal, Quoted, Sp1, NL};
 
         let mut tokens = vec![
             Literal("left".into()),
@@ -1041,7 +1044,7 @@ impl CleanupPaths for Link {
         self
     }
 
-    fn strip_ws(&mut self)  -> &mut Self {
+    fn strip_ws(&mut self) -> &mut Self {
         self.target.primary.strip_ws();
         self.target.secondary.strip_ws();
         self.source.primary.strip_ws();
@@ -1066,9 +1069,9 @@ impl CleanupPaths for Statement {
                 then_elif_statements,
                 else_statements,
             } => {
-                then_elif_statements
-                    .iter_mut()
-                    .for_each(|x| {x.cleanup();} );
+                then_elif_statements.iter_mut().for_each(|x| {
+                    x.cleanup();
+                });
                 else_statements.cleanup();
             }
             Statement::Include(r) => {
@@ -1090,7 +1093,9 @@ impl CleanupPaths for Statement {
                 v.cleanup();
             }
             Statement::Task(t) => {
-                t.get_mut_body().iter_mut().for_each(|x| {x.cleanup();});
+                t.get_mut_body().iter_mut().for_each(|x| {
+                    x.cleanup();
+                });
                 t.get_mut_deps().cleanup();
             }
             _ => {}
@@ -1098,7 +1103,7 @@ impl CleanupPaths for Statement {
         self
     }
 
-    fn strip_ws(&mut self)  -> &mut Self {
+    fn strip_ws(&mut self) -> &mut Self {
         match self {
             Statement::Rule(l, _, _) => {
                 l.strip_ws();
@@ -1112,9 +1117,9 @@ impl CleanupPaths for Statement {
                 then_elif_statements,
                 else_statements,
             } => {
-                then_elif_statements
-                    .iter_mut()
-                    .for_each(|cts| {cts.then_statements.strip_ws();});
+                then_elif_statements.iter_mut().for_each(|cts| {
+                    cts.then_statements.strip_ws();
+                });
                 else_statements.strip_ws();
             }
             Statement::Include(r) => {
@@ -1136,9 +1141,9 @@ impl CleanupPaths for Statement {
                 v.strip_ws();
             }
             Statement::Task(t) => {
-                t.get_mut_body()
-                    .iter_mut()
-                    .for_each(|b| {b.strip_ws();});
+                t.get_mut_body().iter_mut().for_each(|b| {
+                    b.strip_ws();
+                });
                 t.get_mut_deps().strip_ws();
             }
             _ => {}
@@ -1181,22 +1186,24 @@ impl CleanupPaths for Vec<LocatedStatement> {
 impl CleanupPaths for StatementsInFile {
     fn cleanup(&mut self) -> &mut Self {
         match self {
-            StatementsInFile::Current(stmt) => {stmt.statement.cleanup();},
-            StatementsInFile::Includes(includes) => includes
-                .statements
-                .iter_mut()
-                .for_each(|x| {x.cleanup();}),
+            StatementsInFile::Current(stmt) => {
+                stmt.statement.cleanup();
+            }
+            StatementsInFile::Includes(includes) => includes.statements.iter_mut().for_each(|x| {
+                x.cleanup();
+            }),
         };
         self
     }
 
     fn strip_ws(&mut self) -> &mut Self {
         match self {
-            StatementsInFile::Current(stmt) => {stmt.statement.strip_ws();},
-            StatementsInFile::Includes(includes) => includes
-                .statements
-                .iter_mut()
-                .for_each(|x| {x.strip_ws();}),
+            StatementsInFile::Current(stmt) => {
+                stmt.statement.strip_ws();
+            }
+            StatementsInFile::Includes(includes) => includes.statements.iter_mut().for_each(|x| {
+                x.strip_ws();
+            }),
         };
         self
     }

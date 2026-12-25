@@ -156,10 +156,13 @@ pub struct ScriptRuleCommand {
 }
 
 fn lua_max_parallel(outputs: &mlua::Table) -> mlua::Result<Option<std::num::NonZeroU32>> {
-    outputs.get::<Option<u32>>("max_parallel")?.map(|limit| {
-        std::num::NonZeroU32::new(limit)
-            .ok_or_else(|| mlua::Error::runtime("max_parallel must be a positive integer"))
-    }).transpose()
+    outputs
+        .get::<Option<u32>>("max_parallel")?
+        .map(|limit| {
+            std::num::NonZeroU32::new(limit)
+                .ok_or_else(|| mlua::Error::runtime("max_parallel must be a positive integer"))
+        })
+        .transpose()
 }
 
 impl ScriptInputBuilder {
@@ -285,7 +288,8 @@ impl ScriptOutputBuilder {
     }
 
     pub fn push_exclude_pattern(&mut self, regex: &str) -> &mut Self {
-        self.primary_outputs.push(PathExpr::ExcludePattern(regex.to_owned()));
+        self.primary_outputs
+            .push(PathExpr::ExcludePattern(regex.to_owned()));
         self
     }
 
